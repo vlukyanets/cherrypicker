@@ -6,4 +6,5 @@ pub mod exec;
 pub mod icon;
 pub mod keyfile;
 pub mod locale;
+pub mod program;
 pub mod scan;
