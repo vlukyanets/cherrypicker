@@ -4,6 +4,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cherrypicker_desktop::entry::DesktopEntry;
+use cherrypicker_desktop::exec::{self, ExecContext};
 use cherrypicker_desktop::icon::{IconLookup, icon_dirs};
 use cherrypicker_desktop::program::find_program;
 use cherrypicker_index::{Environment, gsettings_icon_theme, icon_theme, load};
@@ -45,26 +46,34 @@ fn main() -> ExitCode {
 }
 
 fn item(entry: &DesktopEntry) -> Item {
-    // The program name finds the app too: "nautilus" should find Files.
-    let program = entry
-        .exec
-        .as_deref()
-        .and_then(|exec| exec.split_whitespace().next())
-        .and_then(|program| Path::new(program).file_name())
-        .and_then(|name| name.to_str());
     let others = [
         Some(entry.untranslated_name.as_str()),
         entry.generic_name.as_deref(),
         entry.untranslated_generic_name.as_deref(),
-        program,
     ]
     .into_iter()
     .flatten()
     .chain(entry.keywords.iter().map(String::as_str))
     .chain(entry.untranslated_keywords.iter().map(String::as_str));
+    let mut haystack = Haystack::new(&entry.name, others);
+    // The program name finds the app too: "nautilus" should find Files.
+    if let Some(program) = program_name(entry) {
+        haystack = haystack.with_program(&program);
+    }
     Item {
         title: entry.name.clone(),
         detail: entry.generic_name.clone().or_else(|| entry.comment.clone()),
-        haystack: Haystack::new(&entry.name, others),
+        haystack,
     }
+}
+
+/// The file name of the program `Exec` runs, past a leading `env VAR=value`.
+fn program_name(entry: &DesktopEntry) -> Option<String> {
+    let argv = exec::expand(entry.exec.as_deref()?, &ExecContext::default()).ok()?;
+    let mut args = argv.iter().map(String::as_str);
+    let mut program = args.next()?;
+    if Path::new(program).file_name().is_some_and(|name| name == "env") {
+        program = args.find(|arg| !arg.contains('=') && !arg.starts_with('-'))?;
+    }
+    Some(Path::new(program).file_name()?.to_str()?.to_string())
 }

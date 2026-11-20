@@ -2,9 +2,13 @@
 
 An application launcher for Wayland, written in Rust.
 
-Status: early development. It finds your applications with their icons, filters them
-as you type and starts the one you pick. Fuzzy matching, input methods and screen
-reader support are not there yet.
+Status: early development. It finds your applications with their icons, matches them
+fuzzily as you type and starts the one you pick. Input methods and screen reader
+support are not there yet.
+
+Matching works like fzf: `ffx` finds Firefox, `vsc` Visual Studio Code. Words in the
+query match separately, in any order. The name counts most; generic names, keywords
+and the program name (`nautilus` finds Files) count too.
 
 Icons come from your icon theme: `gtk-icon-theme-name` in GTK's `settings.ini`
 (`~/.config/gtk-4.0` or `gtk-3.0`), otherwise the GNOME setting read with `gsettings`,
@@ -37,7 +41,7 @@ binds {
 
 | Key | Action |
 |---|---|
-| typing | filter the list (any keyboard layout) |
+| typing | search (any keyboard layout) |
 | Up, Down, Ctrl+P, Ctrl+N | move the selection |
 | Page Up, Page Down | move by a page |
 | Enter, click | start the selected app |

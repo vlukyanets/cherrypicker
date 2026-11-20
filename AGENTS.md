@@ -4,7 +4,7 @@ cherrypicker is an application launcher for Wayland in Rust (a fuzzel / rofi / w
 Noctalia launcher alternative): a layer-shell window that finds desktop applications
 and launches them correctly.
 
-Status: a first usable version (substring search and icons; no IME). The architecture
+Status: a first usable version (fuzzy search and icons; no IME). The architecture
 below is the plan; update this file when the code diverges from it.
 
 ## Stack

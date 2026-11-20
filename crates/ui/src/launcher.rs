@@ -3,7 +3,7 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
-use cherrypicker_match::{Haystack, filter};
+use cherrypicker_match::{Haystack, rank};
 use egui::{
     Align2, Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText, Sense, Stroke, TextEdit,
     TextureHandle, TextureOptions, pos2, vec2,
@@ -26,6 +26,8 @@ pub struct Item {
 
 pub struct Launcher {
     items: Vec<Item>,
+    /// The items' haystacks, kept apart so ranking needs no copies.
+    haystacks: Vec<Haystack>,
     query: String,
     /// Indexes into `items`, best first.
     results: Vec<usize>,
@@ -61,8 +63,10 @@ impl Launcher {
     pub fn new(items: Vec<Item>) -> Launcher {
         let results = (0..items.len()).collect();
         let icons = vec![None; items.len()];
+        let haystacks = items.iter().map(|item| item.haystack.clone()).collect();
         Launcher {
             items,
+            haystacks,
             query: String::new(),
             results,
             selected: 0,
@@ -126,9 +130,7 @@ impl Launcher {
     }
 
     fn refilter(&mut self) {
-        let haystacks: Vec<Haystack> =
-            self.items.iter().map(|item| item.haystack.clone()).collect();
-        self.results = filter(&self.query, &haystacks);
+        self.results = rank(&self.query, &self.haystacks);
         self.selected = 0;
         self.scroll_to_selected = true;
     }

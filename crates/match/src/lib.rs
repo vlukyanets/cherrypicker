@@ -1,99 +1,179 @@
 //! Query normalisation, keyboard-layout transliteration, fuzzy scoring and frecency.
 //! Pure: no I/O, no clock, no Wayland.
-//!
-//! For now only a plain case-insensitive substring search with tiers, enough to make
-//! the launcher usable; fuzzy matching and frecency replace it later.
 
-/// The searchable text of one item, lowercased once instead of on every keystroke.
+pub mod fuzzy;
+
+use fuzzy::Text;
+
+/// What a match in a field other than the name loses: an app named like the query beats
+/// one that only lists the word, but a whole word in a generic name still beats letters
+/// scattered over a name ("term": kitty, a "Terminal emulator", above Telegram).
+const OTHER_FIELD_PENALTY: i32 = 20;
+/// Extra points when the query is exactly the program name (`nautilus` → Files), so it
+/// beats apps that merely contain the word.
+const EXACT_PROGRAM_BONUS: i32 = 16;
+
+/// The searchable text of one item, prepared once instead of on every keystroke.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Haystack {
-    name: String,
-    others: Vec<String>,
+    name: Text,
+    /// The program name from `Exec`, lower-cased, and prepared for matching.
+    program: Option<(String, Text)>,
+    others: Vec<Text>,
 }
 
 impl Haystack {
-    /// `name` ranks above `others` (generic name, keywords, untranslated name, …).
+    /// `others` (generic name, keywords, untranslated name, …) score a little below
+    /// `name`; see `OTHER_FIELD_PENALTY`.
     pub fn new<'a>(name: &str, others: impl IntoIterator<Item = &'a str>) -> Haystack {
         Haystack {
-            name: name.to_lowercase(),
-            others: others
-                .into_iter()
-                .map(str::to_lowercase)
-                .filter(|other| !other.is_empty())
-                .collect(),
+            name: Text::new(name),
+            program: None,
+            others: others.into_iter().filter(|other| !other.is_empty()).map(Text::new).collect(),
         }
     }
 
-    fn tier(&self, query: &str) -> Option<u8> {
-        if self.name.starts_with(query) {
-            return Some(0);
+    /// Makes the program name searchable, with a bonus for an exact hit.
+    pub fn with_program(mut self, program: &str) -> Haystack {
+        if !program.is_empty() {
+            self.program = Some((program.to_lowercase(), Text::new(program)));
         }
-        if self.name.split(|c: char| !c.is_alphanumeric()).any(|word| word.starts_with(query)) {
-            return Some(1);
-        }
-        if self.name.contains(query) {
-            return Some(2);
-        }
-        self.others.iter().any(|other| other.contains(query)).then_some(3)
+        self
+    }
+
+    /// The best score of one query term over all fields.
+    fn score(&self, term: &[char]) -> Option<i32> {
+        let name = fuzzy::score(term, &self.name);
+        let others = self.others.iter().filter_map(|other| fuzzy::score(term, other)).max();
+        let program = self.program.as_ref().and_then(|(lower, text)| {
+            let score = fuzzy::score(term, text)?;
+            let exact = lower.chars().eq(term.iter().copied());
+            Some(if exact { score + EXACT_PROGRAM_BONUS } else { score - OTHER_FIELD_PENALTY })
+        });
+        [name, others.map(|score| score - OTHER_FIELD_PENALTY), program].into_iter().flatten().max()
     }
 }
 
-/// Indexes of the items matching `query`, best first. Within a tier the input order is
-/// kept, so callers pass the items already sorted the way ties should go.
-pub fn filter(query: &str, items: &[Haystack]) -> Vec<usize> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return (0..items.len()).collect();
-    }
-    let mut ranked: Vec<(u8, usize)> = items
+/// Indexes of the items matching `query`, best first. Whitespace separates terms that
+/// must all match, in any order. Ties go to the shorter name, then to the input order.
+pub fn rank(query: &str, items: &[Haystack]) -> Vec<usize> {
+    let terms: Vec<Vec<char>> = query.split_whitespace().map(fuzzy::normalize).collect();
+    let mut ranked: Vec<(i32, usize, usize)> = items
         .iter()
         .enumerate()
-        .filter_map(|(index, item)| Some((item.tier(&query)?, index)))
+        .filter_map(|(index, item)| {
+            let total = terms.iter().map(|term| item.score(term)).sum::<Option<i32>>()?;
+            Some((total, item.name.len(), index))
+        })
         .collect();
-    ranked.sort();
-    ranked.into_iter().map(|(_, index)| index).collect()
+    ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    ranked.into_iter().map(|(_, _, index)| index).collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn items() -> Vec<Haystack> {
-        vec![
-            Haystack::new("Firefox", ["Web Browser", "internet"]),
-            Haystack::new("Files", ["File Manager", "folder"]),
-            Haystack::new("Mozilla Thunderbird", ["Mail Client"]),
-            Haystack::new("Wireshark", ["Network Analyzer"]),
-            Haystack::new("Файлы", ["Files"]),
-        ]
+    type Item<'a> = (&'a str, &'a [&'a str], &'a str);
+
+    fn names(query: &str, items: &[Item<'_>]) -> Vec<String> {
+        let haystacks: Vec<Haystack> = items
+            .iter()
+            .map(|(name, others, program)| {
+                Haystack::new(name, others.iter().copied()).with_program(program)
+            })
+            .collect();
+        rank(query, &haystacks).into_iter().map(|index| items[index].0.to_string()).collect()
     }
 
     #[test]
-    fn an_empty_query_lists_everything_in_order() {
-        assert_eq!(filter("", &items()), [0, 1, 2, 3, 4]);
-        assert_eq!(filter("   ", &items()), [0, 1, 2, 3, 4]);
+    fn an_empty_query_lists_everything_in_input_order() {
+        let items: &[Item<'_>] = &[("Zed", &[], "zed"), ("Alpha", &[], "alpha")];
+        assert_eq!(names("", items), ["Zed", "Alpha"]);
+        assert_eq!(names("   ", items), ["Zed", "Alpha"]);
+    }
+
+    /// anyrun#249: "fire" did not put Firefox in the top five, because other apps
+    /// listed the word in their keywords.
+    #[test]
+    fn a_name_match_beats_keywords() {
+        let items: &[Item<'_>] = &[
+            ("Brasero", &["fire", "burn", "disc"], "brasero"),
+            ("Firewall Configuration", &[], "firewall-config"),
+            ("Firefox", &["web", "browser"], "firefox"),
+        ];
+        assert_eq!(names("fire", items), ["Firefox", "Firewall Configuration", "Brasero"]);
+    }
+
+    /// rofi#2256: generic names pushed apps that merely describe themselves with the
+    /// word above the app with that name.
+    #[test]
+    fn a_name_match_beats_a_generic_name() {
+        let items: &[Item<'_>] = &[
+            ("kitty", &["Terminal emulator"], "kitty"),
+            ("Terminator", &["Terminal emulator"], "terminator"),
+        ];
+        assert_eq!(names("term", items), ["Terminator", "kitty"]);
+    }
+
+    /// Seen on a real system: Telegram's scattered t-e…r…m beat kitty's "Terminal".
+    #[test]
+    fn a_whole_word_elsewhere_beats_scattered_name_letters() {
+        let items: &[Item<'_>] = &[
+            ("Telegram", &["Messenger"], "telegram-desktop"),
+            ("kitty", &["Terminal emulator"], "kitty"),
+            ("Volume Control", &["Sound settings"], "pavucontrol"),
+            ("btop++", &["System Monitor"], "btop"),
+        ];
+        assert_eq!(names("term", items)[0], "kitty");
+        assert_eq!(names("mon", items)[0], "btop++");
+    }
+
+    /// fuzzel#782: typing the program name should find its app first.
+    #[test]
+    fn the_exact_program_name_wins() {
+        let items: &[Item<'_>] = &[
+            ("Codeblocks", &[], "codeblocks"),
+            ("Visual Studio Code", &[], "code"),
+            ("Nautilus Scripts Manager", &[], "nsm"),
+            ("Files", &["folder"], "nautilus"),
+        ];
+        assert_eq!(names("code", items)[0], "Visual Studio Code");
+        assert_eq!(names("nautilus", items)[0], "Files");
     }
 
     #[test]
-    fn name_prefix_beats_word_prefix_beats_substring_beats_other_fields() {
-        // "fi": Firefox and Files start with it, Файлы only has it in another field.
-        assert_eq!(filter("fi", &items()), [0, 1, 4]);
-        // "thun": a word inside the name.
-        assert_eq!(filter("thun", &items()), [2]);
-        // "ire": inside "Firefox" and "Wireshark", in input order.
-        assert_eq!(filter("ire", &items()), [0, 3]);
-        // "browser": only in another field.
-        assert_eq!(filter("browser", &items()), [0]);
+    fn matches_fuzzily_and_by_initials() {
+        let items: &[Item<'_>] = &[
+            ("Firefox", &[], "firefox"),
+            ("Visual Studio Code", &[], "code"),
+            ("Files", &[], "nautilus"),
+        ];
+        assert_eq!(names("ffx", items), ["Firefox"]);
+        assert_eq!(names("vsc", items), ["Visual Studio Code"]);
+        assert!(names("zzz", items).is_empty());
+    }
+
+    #[test]
+    fn every_term_must_match_in_any_order() {
+        let items: &[Item<'_>] =
+            &[("Visual Studio Code", &[], "code"), ("Android Studio", &[], "android-studio")];
+        assert_eq!(names("studio code", items), ["Visual Studio Code"]);
+        assert_eq!(names("code studio", items), ["Visual Studio Code"]);
+        assert_eq!(names("studio", items).len(), 2);
+    }
+
+    #[test]
+    fn ties_go_to_the_shorter_name() {
+        let items: &[Item<'_>] =
+            &[("Firefox Developer Edition", &[], "firefox-dev"), ("Firefox", &[], "firefox")];
+        assert_eq!(names("firefox", items), ["Firefox", "Firefox Developer Edition"]);
     }
 
     #[test]
     fn ignores_case_beyond_ascii() {
-        assert_eq!(filter("ФАЙ", &items()), [4]);
-        assert_eq!(filter("FIREFOX", &items()), [0]);
-    }
-
-    #[test]
-    fn misses_return_nothing() {
-        assert!(filter("zzz", &items()).is_empty());
+        let items: &[Item<'_>] = &[("Файлы", &["Files"], "nautilus")];
+        assert_eq!(names("ФАЙ", items), ["Файлы"]);
+        assert_eq!(names("files", items), ["Файлы"]);
     }
 }
