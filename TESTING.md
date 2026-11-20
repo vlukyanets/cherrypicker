@@ -21,6 +21,8 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 5. Enter starts the selected app and the launcher closes; so does a click on a row.
 6. A `Terminal=true` app (btop, htop) opens in a terminal.
 7. Escape closes the launcher without starting anything.
-8. While the window is open and idle, even with the mouse over it, the process uses no
+8. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
+   the next time it is near the top of the list.
+9. While the window is open and idle, even with the mouse over it, the process uses no
    CPU:
    `awk '{print $14+$15}' /proc/$(pgrep -n cherrypicker)/stat` stays the same.

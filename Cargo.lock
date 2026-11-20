@@ -118,6 +118,7 @@ name = "cherrypicker-index"
 version = "0.1.0"
 dependencies = [
  "cherrypicker-desktop",
+ "cherrypicker-match",
  "tempfile",
 ]
 

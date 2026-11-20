@@ -49,7 +49,7 @@ Linux only. No other platforms are a goal.
 |---|---|---|
 | `crates/desktop` (`cherrypicker-desktop`) | XDG base dirs, `.desktop` parsing, desktop-file-ID shadowing, `Exec` field codes, actions, icon theme lookup | — |
 | `crates/match` (`cherrypicker-match`) | Query normalisation, keyboard-layout transliteration, fuzzy scoring, frecency. Pure | — |
-| `crates/index` (`cherrypicker-index`) | Builds the entry list, on-disk cache, invalidation by mtime / inotify | desktop |
+| `crates/index` (`cherrypicker-index`) | Builds the entry list, on-disk cache and launch history, invalidation by mtime / inotify | desktop, match |
 | `crates/launch` (`cherrypicker-launch`) | Spawning: transient systemd scope over D-Bus, clean env and fds, xdg-activation token, terminal apps, D-Bus activation | desktop |
 | `crates/ui` (`cherrypicker-ui`) | Wayland client (layer-shell, outputs, scale), EGL + egui, keyboard (xkb), text-input-v3 (IME), AccessKit | match |
 | `bins/cherrypicker` | CLI, config, glue | all |

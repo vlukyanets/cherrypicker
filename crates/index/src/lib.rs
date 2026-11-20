@@ -9,6 +9,7 @@ use cherrypicker_desktop::keyfile::KeyFile;
 use cherrypicker_desktop::locale::Locales;
 use cherrypicker_desktop::program::find_program;
 use cherrypicker_desktop::scan;
+use cherrypicker_match::frecency::History;
 
 /// The environment variables the entry list depends on.
 #[derive(Debug, Clone, Default)]
@@ -17,6 +18,7 @@ pub struct Environment {
     pub xdg_data_home: Option<String>,
     pub xdg_data_dirs: Option<String>,
     pub xdg_config_home: Option<String>,
+    pub xdg_state_home: Option<String>,
     pub xdg_current_desktop: Option<String>,
     pub path: Option<String>,
     pub language: Option<String>,
@@ -33,6 +35,7 @@ impl Environment {
             xdg_data_home: var("XDG_DATA_HOME"),
             xdg_data_dirs: var("XDG_DATA_DIRS"),
             xdg_config_home: var("XDG_CONFIG_HOME"),
+            xdg_state_home: var("XDG_STATE_HOME"),
             xdg_current_desktop: var("XDG_CURRENT_DESKTOP"),
             path: var("PATH"),
             language: var("LANGUAGE"),
@@ -72,6 +75,16 @@ impl Environment {
         self.home.as_deref().filter(|home| !home.is_empty()).map(Path::new)
     }
 
+    /// Where the launch history lives: `$XDG_STATE_HOME/cherrypicker/history`, or
+    /// `~/.local/state/cherrypicker/history`.
+    pub fn history_path(&self) -> Option<PathBuf> {
+        let state = match self.xdg_state_home.as_deref().filter(|dir| !dir.is_empty()) {
+            Some(dir) => PathBuf::from(dir),
+            None => self.home()?.join(".local/state"),
+        };
+        Some(state.join("cherrypicker/history"))
+    }
+
     /// `XDG_CONFIG_HOME`, or `~/.config` when it is unset or empty.
     pub fn config_home(&self) -> Option<PathBuf> {
         match self.xdg_config_home.as_deref().filter(|dir| !dir.is_empty()) {
@@ -79,6 +92,23 @@ impl Environment {
             None => self.home().map(|home| home.join(".config")),
         }
     }
+}
+
+/// The launch history at `path`; empty when the file is missing or unreadable, so a
+/// first start or a damaged file never stops the launcher.
+pub fn load_history(path: &Path) -> History {
+    std::fs::read_to_string(path).map(|text| History::parse(&text)).unwrap_or_default()
+}
+
+/// Writes the history through a temporary file and a rename, so a crash mid-write
+/// leaves the old file intact.
+pub fn save_history(path: &Path, history: &History, now: u64) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let temporary = path.with_extension("tmp");
+    std::fs::write(&temporary, history.to_text(now))?;
+    std::fs::rename(&temporary, path)
 }
 
 /// The icon theme to use: `gtk-icon-theme-name` from GTK's `settings.ini` (GTK 4, then
@@ -184,6 +214,26 @@ mod tests {
         let entries = load(&[user, system], &Locales::default(), &["niri"], Some("/usr/bin:/bin"));
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "Present", "zed"]);
+    }
+
+    #[test]
+    fn saves_and_loads_the_history() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let path = root.path().join("state/cherrypicker/history");
+        assert_eq!(load_history(&path), History::default());
+        let mut history = History::default();
+        history.record_launch("kitty.desktop", 10);
+        save_history(&path, &history, 10).expect("saved");
+        assert_eq!(load_history(&path), history);
+        assert!(!path.with_extension("tmp").exists());
+    }
+
+    #[test]
+    fn history_lives_in_the_state_dir() {
+        let env = Environment { home: Some("/h".into()), ..Environment::default() };
+        assert_eq!(env.history_path(), Some(PathBuf::from("/h/.local/state/cherrypicker/history")));
+        let env = Environment { xdg_state_home: Some("/s".into()), ..env };
+        assert_eq!(env.history_path(), Some(PathBuf::from("/s/cherrypicker/history")));
     }
 
     #[test]

@@ -10,6 +10,10 @@ Matching works like fzf: `ffx` finds Firefox, `vsc` Visual Studio Code. Words in
 query match separately, in any order. The name counts most; generic names, keywords
 and the program name (`nautilus` finds Files) count too.
 
+Apps you start often and recently rank higher, and come first when the query is empty.
+The history is in `~/.local/state/cherrypicker/history` (or under `$XDG_STATE_HOME`), one
+app per line; it fades by half every week and can be deleted at any time.
+
 Icons come from your icon theme: `gtk-icon-theme-name` in GTK's `settings.ini`
 (`~/.config/gtk-4.0` or `gtk-3.0`), otherwise the GNOME setting read with `gsettings`,
 otherwise `hicolor`. PNG and SVG icons are shown; XPM and gzipped SVG are not.

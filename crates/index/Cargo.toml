@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cherrypicker-desktop.workspace = true
+cherrypicker-match.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

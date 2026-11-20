@@ -22,12 +22,15 @@ pub struct Item {
     pub title: String,
     pub detail: Option<String>,
     pub haystack: Haystack,
+    /// The launch history weight; more used items rank higher.
+    pub weight: f64,
 }
 
 pub struct Launcher {
     items: Vec<Item>,
-    /// The items' haystacks, kept apart so ranking needs no copies.
+    /// The items' haystacks and weights, kept apart so ranking needs no copies.
     haystacks: Vec<Haystack>,
+    weights: Vec<f64>,
     query: String,
     /// Indexes into `items`, best first.
     results: Vec<usize>,
@@ -61,12 +64,14 @@ const DETAIL: Color32 = Color32::from_rgb(0x9a, 0x9e, 0xaa);
 
 impl Launcher {
     pub fn new(items: Vec<Item>) -> Launcher {
-        let results = (0..items.len()).collect();
         let icons = vec![None; items.len()];
-        let haystacks = items.iter().map(|item| item.haystack.clone()).collect();
+        let haystacks: Vec<Haystack> = items.iter().map(|item| item.haystack.clone()).collect();
+        let weights: Vec<f64> = items.iter().map(|item| item.weight).collect();
+        let results = rank("", &haystacks, &weights);
         Launcher {
             items,
             haystacks,
+            weights,
             query: String::new(),
             results,
             selected: 0,
@@ -130,7 +135,7 @@ impl Launcher {
     }
 
     fn refilter(&mut self) {
-        self.results = rank(&self.query, &self.haystacks);
+        self.results = rank(&self.query, &self.haystacks, &self.weights);
         self.selected = 0;
         self.scroll_to_selected = true;
     }
@@ -323,6 +328,7 @@ mod tests {
                 title: format!("App {i}"),
                 detail: None,
                 haystack: Haystack::new("app", []),
+                weight: 0.0,
             })
             .collect();
         let mut launcher = Launcher::new(items);

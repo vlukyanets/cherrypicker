@@ -1,6 +1,7 @@
 //! Query normalisation, keyboard-layout transliteration, fuzzy scoring and frecency.
 //! Pure: no I/O, no clock, no Wayland.
 
+pub mod frecency;
 pub mod fuzzy;
 
 use fuzzy::Text;
@@ -54,16 +55,35 @@ impl Haystack {
     }
 }
 
+/// How much launch history can add to a match: about the difference between a match at
+/// a word start and one inside a word, so habits reorder similar matches but do not
+/// lift a poor match over a good one.
+const MAX_HISTORY_BONUS: i32 = 30;
+const HISTORY_BONUS_SCALE: f64 = 10.0;
+
+fn history_bonus(weight: f64) -> i32 {
+    ((weight.max(0.0).ln_1p() * HISTORY_BONUS_SCALE) as i32).min(MAX_HISTORY_BONUS)
+}
+
 /// Indexes of the items matching `query`, best first. Whitespace separates terms that
-/// must all match, in any order. Ties go to the shorter name, then to the input order.
-pub fn rank(query: &str, items: &[Haystack]) -> Vec<usize> {
+/// must all match, in any order. `weights` are the launch history weights by item (see
+/// [`frecency::History::weight`]; missing ones count as 0). With an empty query every
+/// item is listed, the most used first. Ties go to the shorter name, then to the input
+/// order.
+pub fn rank(query: &str, items: &[Haystack], weights: &[f64]) -> Vec<usize> {
     let terms: Vec<Vec<char>> = query.split_whitespace().map(fuzzy::normalize).collect();
+    let weight = |index: usize| weights.get(index).copied().unwrap_or(0.0);
+    if terms.is_empty() {
+        let mut all: Vec<usize> = (0..items.len()).collect();
+        all.sort_by(|&a, &b| weight(b).total_cmp(&weight(a)).then(a.cmp(&b)));
+        return all;
+    }
     let mut ranked: Vec<(i32, usize, usize)> = items
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
             let total = terms.iter().map(|term| item.score(term)).sum::<Option<i32>>()?;
-            Some((total, item.name.len(), index))
+            Some((total + history_bonus(weight(index)), item.name.len(), index))
         })
         .collect();
     ranked.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
@@ -77,13 +97,20 @@ mod tests {
     type Item<'a> = (&'a str, &'a [&'a str], &'a str);
 
     fn names(query: &str, items: &[Item<'_>]) -> Vec<String> {
+        weighted(query, items, &[])
+    }
+
+    fn weighted(query: &str, items: &[Item<'_>], weights: &[f64]) -> Vec<String> {
         let haystacks: Vec<Haystack> = items
             .iter()
             .map(|(name, others, program)| {
                 Haystack::new(name, others.iter().copied()).with_program(program)
             })
             .collect();
-        rank(query, &haystacks).into_iter().map(|index| items[index].0.to_string()).collect()
+        rank(query, &haystacks, weights)
+            .into_iter()
+            .map(|index| items[index].0.to_string())
+            .collect()
     }
 
     #[test]
@@ -168,6 +195,26 @@ mod tests {
         let items: &[Item<'_>] =
             &[("Firefox Developer Edition", &[], "firefox-dev"), ("Firefox", &[], "firefox")];
         assert_eq!(names("firefox", items), ["Firefox", "Firefox Developer Edition"]);
+    }
+
+    #[test]
+    fn launch_history_reorders_similar_matches() {
+        let items: &[Item<'_>] = &[("Files", &[], "nautilus"), ("Firefox", &[], "firefox")];
+        assert_eq!(names("f", items), ["Files", "Firefox"]);
+        assert_eq!(weighted("f", items, &[0.0, 3.0]), ["Firefox", "Files"]);
+    }
+
+    #[test]
+    fn launch_history_orders_the_full_list() {
+        let items: &[Item<'_>] =
+            &[("Alpha", &[], "a"), ("Beta", &[], "b"), ("Gamma", &[], "g"), ("Delta", &[], "d")];
+        assert_eq!(weighted("", items, &[0.0, 2.0, 0.5]), ["Beta", "Gamma", "Alpha", "Delta"]);
+    }
+
+    #[test]
+    fn launch_history_does_not_lift_a_poor_match_over_a_good_one() {
+        let items: &[Item<'_>] = &[("Wildfire", &[], "wildfire"), ("Firefox", &[], "firefox")];
+        assert_eq!(weighted("fire", items, &[1000.0, 0.0]), ["Firefox", "Wildfire"]);
     }
 
     #[test]
