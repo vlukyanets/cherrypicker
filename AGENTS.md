@@ -82,6 +82,14 @@ publishing):
 - Extensions talk to cherrypicker over a process/stdin protocol, not loaded `.so` files.
 - One config file (TOML) for behaviour and theme; no CSS.
 - Screen reader support (AT-SPI) is a goal: no other Wayland launcher has it.
+- Fuzzy matching is our own (in `match`), not a matcher crate: the ranking is tuned for
+  a launcher and the layout transliteration plugs into it.
+- Launch history (frecency) is a plain TSV file in `$XDG_STATE_HOME/cherrypicker/`,
+  bounded in size.
+- Launched apps go into their own systemd scope through zbus (StartTransientUnit).
+- The CJK fallback font is found with `fc-match` off the startup path; the config can
+  name a file instead.
+- Config: `$XDG_CONFIG_HOME/cherrypicker/config.toml`, read with `toml` + `serde`.
 
 ## How changes are made
 
