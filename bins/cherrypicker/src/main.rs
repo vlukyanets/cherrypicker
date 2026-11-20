@@ -50,17 +50,26 @@ fn main() -> ExitCode {
             icon_names.iter().map(find).collect()
         });
     let (width, height) = config.window_size();
-    if let Err(error) = cherrypicker_ui::run(&mut launcher, width, height) {
-        eprintln!("cherrypicker: {error}");
-        return ExitCode::FAILURE;
-    }
+    let exit = match cherrypicker_ui::run(&mut launcher, width, height) {
+        Ok(exit) => exit,
+        Err(error) => {
+            eprintln!("cherrypicker: {error}");
+            return ExitCode::FAILURE;
+        }
+    };
     let Some(entry) = launcher.chosen().and_then(|index| entries.get(index)) else {
         return ExitCode::SUCCESS;
     };
     let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();
     let terminal = config.launch.terminal.as_deref();
-    let launched = cherrypicker_launch::command(entry, None, terminal, is_installed)
-        .and_then(|argv| cherrypicker_launch::spawn(&argv, entry.working_dir.as_deref()));
+    let launched =
+        cherrypicker_launch::command(entry, None, terminal, is_installed).and_then(|argv| {
+            cherrypicker_launch::spawn(
+                &argv,
+                entry.working_dir.as_deref(),
+                exit.activation_token.as_deref(),
+            )
+        });
     match launched {
         Ok(()) => {
             history.record_launch(&entry.id, unix_now());

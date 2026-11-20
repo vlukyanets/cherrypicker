@@ -230,7 +230,7 @@ impl View for Launcher {
         }
         if enter && let Some(&index) = self.results.get(self.selected) {
             self.chosen = Some(index);
-            return Flow::Exit;
+            return Flow::Launch;
         }
         match (up, down, page_up, page_down) {
             (true, ..) => self.move_selection(-1),
@@ -352,7 +352,7 @@ impl View for Launcher {
             });
         if let Some(index) = clicked {
             self.chosen = Some(index);
-            return Flow::Exit;
+            return Flow::Launch;
         }
         Flow::Continue
     }

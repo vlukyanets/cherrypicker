@@ -83,13 +83,29 @@ pub fn command(
     Ok(terminal.iter().map(|part| part.to_string()).chain(argv).collect())
 }
 
+/// The variables apps read an activation token from: `XDG_ACTIVATION_TOKEN` (Wayland)
+/// and `DESKTOP_STARTUP_ID` (startup notification, read by older toolkits).
+const TOKEN_VARIABLES: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
+
 /// Starts `argv` detached: its own process group, no stdio. The launcher exits right
-/// after, so the child is not waited for.
-pub fn spawn(argv: &[String], working_dir: Option<&str>) -> Result<(), LaunchError> {
+/// after, so the child is not waited for. `activation_token` lets the compositor focus
+/// the app's window; without one, a token the launcher itself was started with is not
+/// passed on (it was meant for the launcher).
+pub fn spawn(
+    argv: &[String],
+    working_dir: Option<&str>,
+    activation_token: Option<&str>,
+) -> Result<(), LaunchError> {
     let (program, args) = argv.split_first().ok_or(LaunchError::Exec(ExecError::Empty))?;
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    for variable in TOKEN_VARIABLES {
+        match activation_token {
+            Some(token) => command.env(variable, token),
+            None => command.env_remove(variable),
+        };
+    }
     if let Some(dir) = working_dir.filter(|dir| Path::new(dir).is_dir()) {
         command.current_dir(dir);
     }
@@ -141,6 +157,35 @@ mod tests {
         .expect("command");
         assert_eq!(argv[..2], ["xdg-terminal-exec", "btop"]);
         assert!(matches!(command(&entry, None, None, |_| false), Err(LaunchError::NoTerminal)));
+    }
+
+    fn environment_of_child(token: Option<&str>) -> String {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = dir.path().join("env");
+        let script =
+            format!("echo \"$XDG_ACTIVATION_TOKEN|$DESKTOP_STARTUP_ID|$PWD\" > {}", out.display());
+        let argv = ["sh".to_string(), "-c".to_string(), script];
+        spawn(&argv, Some("/"), token).expect("spawned");
+        // The child is detached; wait for its file instead of for the child.
+        for _ in 0..200 {
+            if let Ok(text) = std::fs::read_to_string(&out)
+                && text.ends_with('\n')
+            {
+                return text;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the child did not write its environment");
+    }
+
+    /// One test for both cases: `set_var` must not run while another thread spawns.
+    #[test]
+    fn passes_the_activation_token_but_not_one_meant_for_the_launcher() {
+        assert_eq!(environment_of_child(Some("tok-1")), "tok-1|tok-1|/\n");
+        // SAFETY: no other test in this crate spawns processes or reads the environment,
+        // and this one is sequential.
+        unsafe { std::env::set_var("XDG_ACTIVATION_TOKEN", "stale") };
+        assert_eq!(environment_of_child(None), "||/\n");
     }
 
     #[test]

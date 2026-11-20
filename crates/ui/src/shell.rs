@@ -28,6 +28,10 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
     self, WpCursorShapeDeviceV1,
 };
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
+    self, XdgActivationTokenV1,
+};
+use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     Layer, ZwlrLayerShellV1,
 };
@@ -43,7 +47,20 @@ use crate::keys;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Flow {
     Continue,
+    /// Close the window.
     Exit,
+    /// Close the window and hand focus on: an activation token is requested for the
+    /// app about to start (see [`Exit::activation_token`]).
+    Launch,
+}
+
+/// How the window ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Exit {
+    /// An xdg-activation token for the app the view launches, when the view returned
+    /// [`Flow::Launch`] and the compositor gave one. Pass it to the app in
+    /// `XDG_ACTIVATION_TOKEN` so the compositor focuses its window.
+    pub activation_token: Option<String>,
 }
 
 /// The content of the window, drawn every frame.
@@ -89,8 +106,9 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
 /// Shows `view` in a centred overlay of `width` × `height` logical pixels with exclusive
-/// keyboard focus, until the view returns [`Flow::Exit`] or the compositor closes it.
-pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellError> {
+/// keyboard focus, until the view returns [`Flow::Exit`] or [`Flow::Launch`], or the
+/// compositor closes it.
+pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellError> {
     let conn = Connection::connect_to_env()
         .map_err(|e| ShellError::new("connect to the Wayland compositor", e))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)
@@ -103,12 +121,14 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
     })?;
     // Without a seat there is no input, but the window can still be shown.
     // Version 8 brings axis_value120: wheel notches apart from pixel distances.
-    let _seat: Option<WlSeat> = globals.bind(&qh, 1..=9, ()).ok();
+    let seat: Option<WlSeat> = globals.bind(&qh, 1..=9, ()).ok();
     let cursor_shape: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     // Without it there is no paste, nothing else is lost.
     let data_manager: Option<WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
+    let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
 
     let mut state = State::new(cursor_shape, data_manager);
+    state.seat = seat;
     let surface = compositor.create_surface(&qh, ());
     let layer = layer_shell.get_layer_surface(
         &surface,
@@ -153,6 +173,7 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
     let start = Instant::now();
     let mut applied_scale = state.scale;
     let mut repaint_at: Option<Instant> = Some(Instant::now());
+    let mut exit = Exit::default();
 
     loop {
         queue
@@ -201,6 +222,13 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
             if flow == Flow::Exit {
                 break;
             }
+            if flow == Flow::Launch {
+                // While the window still has focus: the token proves the user asked.
+                exit.activation_token = activation.as_ref().and_then(|activation| {
+                    request_token(&mut queue, &mut state, activation, &surface)
+                });
+                break;
+            }
             // Ask for the next frame callback before the swap commits this frame.
             surface.frame(&qh, ());
             state.frame_pending = true;
@@ -247,7 +275,49 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
     layer.destroy();
     surface.destroy();
     let _ = conn.flush();
-    Ok(())
+    Ok(exit)
+}
+
+/// How long the compositor gets to answer a token request; the app starts anyway.
+const TOKEN_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn request_token(
+    queue: &mut wayland_client::EventQueue<State>,
+    state: &mut State,
+    activation: &XdgActivationV1,
+    surface: &WlSurface,
+) -> Option<String> {
+    let token = activation.get_activation_token(&queue.handle(), ());
+    if let (Some(serial), Some(seat)) = (state.input_serial, &state.seat) {
+        token.set_serial(serial, seat);
+    }
+    token.set_surface(surface);
+    token.commit();
+    state.activation_token = None;
+    let deadline = Instant::now() + TOKEN_TIMEOUT;
+    while state.activation_token.is_none() && Instant::now() < deadline {
+        if queue.flush().is_err() {
+            break;
+        }
+        if let Some(guard) = queue.prepare_read() {
+            let left = deadline.saturating_duration_since(Instant::now());
+            let fd = guard.connection_fd();
+            let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
+            let timeout = rustix::event::Timespec {
+                tv_sec: left.as_secs() as i64,
+                tv_nsec: i64::from(left.subsec_nanos()),
+            };
+            let ready = rustix::event::poll(&mut fds, Some(&timeout)).is_ok_and(|ready| ready > 0);
+            if ready {
+                let _ = guard.read();
+            }
+        }
+        if queue.dispatch_pending(state).is_err() {
+            break;
+        }
+    }
+    token.destroy();
+    state.activation_token.take()
 }
 
 /// The scroll of one pointer frame for egui. A wheel sends both notches and a pixel
@@ -407,6 +477,10 @@ struct State {
     scroll_value120: i32,
     scroll_pixels: f64,
     cursor_shape: Option<WpCursorShapeManagerV1>,
+    seat: Option<WlSeat>,
+    /// The serial of the last key or button press, for activation tokens.
+    input_serial: Option<u32>,
+    activation_token: Option<String>,
     data_manager: Option<WlDataDeviceManager>,
     data_device: Option<WlDataDevice>,
     /// What the clipboard holds now, as offered while we have keyboard focus.
@@ -439,6 +513,9 @@ impl State {
             scroll_value120: 0,
             scroll_pixels: 0.0,
             cursor_shape,
+            seat: None,
+            input_serial: None,
+            activation_token: None,
             data_manager,
             data_device: None,
             selection: None,
@@ -524,6 +601,22 @@ delegate_noop!(State: ignore ZwlrLayerShellV1);
 delegate_noop!(State: ignore WpCursorShapeManagerV1);
 delegate_noop!(State: ignore WpCursorShapeDeviceV1);
 delegate_noop!(State: ignore WlDataDeviceManager);
+delegate_noop!(State: ignore XdgActivationV1);
+
+impl Dispatch<XdgActivationTokenV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &XdgActivationTokenV1,
+        event: xdg_activation_token_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let xdg_activation_token_v1::Event::Done { token } = event {
+            state.activation_token = Some(token);
+        }
+    }
+}
 
 impl Dispatch<WlDataDevice, ()> for State {
     fn event(
@@ -665,8 +758,11 @@ impl Dispatch<WlKeyboard, ()> for State {
                     state.xkb_state = Some(xkb::State::new(&keymap));
                 }
             }
-            wl_keyboard::Event::Key { key, state: WEnum::Value(key_state), .. } => {
+            wl_keyboard::Event::Key { serial, key, state: WEnum::Value(key_state), .. } => {
                 let pressed = key_state == wl_keyboard::KeyState::Pressed;
+                if pressed {
+                    state.input_serial = Some(serial);
+                }
                 state.key(key, pressed, false);
                 if pressed {
                     let repeats = state.xkb_state.as_ref().is_some_and(|xkb_state| {
@@ -733,7 +829,12 @@ impl Dispatch<WlPointer, ()> for State {
                 state.events.push(egui::Event::PointerMoved(state.pointer));
             }
             wl_pointer::Event::Leave { .. } => state.events.push(egui::Event::PointerGone),
-            wl_pointer::Event::Button { button, state: WEnum::Value(button_state), .. } => {
+            wl_pointer::Event::Button {
+                serial, button, state: WEnum::Value(button_state), ..
+            } => {
+                if button_state == wl_pointer::ButtonState::Pressed {
+                    state.input_serial = Some(serial);
+                }
                 let button = match button {
                     BTN_LEFT => egui::PointerButton::Primary,
                     BTN_RIGHT => egui::PointerButton::Secondary,

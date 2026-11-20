@@ -12,4 +12,4 @@ pub mod launcher;
 mod shell;
 
 pub use fonts::FontFace;
-pub use shell::{Flow, ShellError, View, run};
+pub use shell::{Exit, Flow, ShellError, View, run};
