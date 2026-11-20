@@ -160,6 +160,9 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
             if flow == Flow::Exit {
                 break;
             }
+            // Ask for the next frame callback before the swap commits this frame.
+            surface.frame(&qh, ());
+            state.frame_pending = true;
             gfx.paint(
                 &ctx,
                 output.shapes,
