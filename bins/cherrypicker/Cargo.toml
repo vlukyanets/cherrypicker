@@ -5,3 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cherrypicker-desktop.workspace = true
+cherrypicker-index.workspace = true
+cherrypicker-launch.workspace = true
+cherrypicker-match.workspace = true
+cherrypicker-ui.workspace = true

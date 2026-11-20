@@ -11,6 +11,9 @@ license = "MIT OR Apache-2.0"
 # internal
 cherrypicker-desktop = { path = "crates/desktop" }
 cherrypicker-match = { path = "crates/match" }
+cherrypicker-index = { path = "crates/index" }
+cherrypicker-launch = { path = "crates/launch" }
+cherrypicker-ui = { path = "crates/ui" }
 
 # other
 tempfile = "3.27"

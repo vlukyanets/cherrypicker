@@ -1,3 +1,61 @@
 //! cherrypicker: an application launcher for Wayland.
 
-fn main() {}
+use std::path::Path;
+use std::process::ExitCode;
+
+use cherrypicker_desktop::entry::DesktopEntry;
+use cherrypicker_desktop::program::find_program;
+use cherrypicker_index::{Environment, load};
+use cherrypicker_match::Haystack;
+use cherrypicker_ui::launcher::{Item, Launcher};
+
+const WIDTH: u32 = 640;
+const HEIGHT: u32 = 440;
+
+fn main() -> ExitCode {
+    let env = Environment::from_process();
+    let entries = load(&env.data_dirs(), &env.locales(), &env.desktops(), env.path.as_deref());
+    let mut launcher = Launcher::new(entries.iter().map(item).collect());
+    if let Err(error) = cherrypicker_ui::run(&mut launcher, WIDTH, HEIGHT) {
+        eprintln!("cherrypicker: {error}");
+        return ExitCode::FAILURE;
+    }
+    let Some(entry) = launcher.chosen().and_then(|index| entries.get(index)) else {
+        return ExitCode::SUCCESS;
+    };
+    let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();
+    let launched = cherrypicker_launch::command(entry, None, is_installed)
+        .and_then(|argv| cherrypicker_launch::spawn(&argv, entry.working_dir.as_deref()));
+    match launched {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("cherrypicker: {}: {error}", entry.name);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn item(entry: &DesktopEntry) -> Item {
+    // The program name finds the app too: "nautilus" should find Files.
+    let program = entry
+        .exec
+        .as_deref()
+        .and_then(|exec| exec.split_whitespace().next())
+        .and_then(|program| Path::new(program).file_name())
+        .and_then(|name| name.to_str());
+    let others = [
+        Some(entry.untranslated_name.as_str()),
+        entry.generic_name.as_deref(),
+        entry.untranslated_generic_name.as_deref(),
+        program,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(entry.keywords.iter().map(String::as_str))
+    .chain(entry.untranslated_keywords.iter().map(String::as_str));
+    Item {
+        title: entry.name.clone(),
+        detail: entry.generic_name.clone().or_else(|| entry.comment.clone()),
+        haystack: Haystack::new(&entry.name, others),
+    }
+}
