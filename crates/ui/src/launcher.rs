@@ -1,6 +1,7 @@
 //! The launcher view: a search field over a list of results.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
 
 use cherrypicker_match::{Haystack, rank};
@@ -9,6 +10,7 @@ use egui::{
     TextureHandle, TextureOptions, pos2, vec2,
 };
 
+use crate::fonts::{FallbackFonts, FontFace};
 use crate::icons;
 use crate::shell::{Flow, View};
 
@@ -40,12 +42,12 @@ pub struct Launcher {
     /// How far the list is scrolled, for tests.
     scroll_offset: f32,
     chosen: Option<usize>,
-    styled: bool,
     icon_source: Option<IconSource>,
     /// Decoded icons arriving from the loading thread.
     icon_receiver: Option<Receiver<(usize, egui::ColorImage)>>,
     icons: Vec<Option<TextureHandle>>,
     style: Style,
+    fallback_font: Option<FontFace>,
 }
 
 /// Space between the row edge, the icon and the text.
@@ -108,12 +110,19 @@ impl Launcher {
             scroll_to_selected: false,
             scroll_offset: 0.0,
             chosen: None,
-            styled: false,
             icon_source: None,
             icon_receiver: None,
             icons,
             style: Style::default(),
+            fallback_font: None,
         }
+    }
+
+    /// The font for characters the built-in fonts lack; `fc-match` finds one when
+    /// this is not set.
+    pub fn with_fallback_font(mut self, face: Option<FontFace>) -> Launcher {
+        self.fallback_font = face;
+        self
     }
 
     pub fn with_style(mut self, style: Style) -> Launcher {
@@ -188,15 +197,17 @@ impl Launcher {
 }
 
 impl View for Launcher {
+    fn setup(&mut self, ctx: &egui::Context) {
+        let style = self.style;
+        ctx.set_visuals(egui::Visuals::dark());
+        ctx.options_mut(|options| {
+            options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
+        });
+        ctx.add_font_provider(Arc::new(FallbackFonts::new(self.fallback_font.clone())));
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
         let style = self.style;
-        if !self.styled {
-            ui.ctx().set_visuals(egui::Visuals::dark());
-            ui.ctx().options_mut(|options| {
-                options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
-            });
-            self.styled = true;
-        }
         if let Some(source) = self.icon_source.take() {
             self.start_loading_icons(ui.ctx(), source);
         }
@@ -381,6 +392,7 @@ mod tests {
             .collect();
         let mut launcher = Launcher::new(items);
         let ctx = egui::Context::default();
+        launcher.setup(&ctx);
         run_frame(
             &ctx,
             &mut launcher,

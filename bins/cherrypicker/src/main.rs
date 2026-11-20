@@ -38,8 +38,10 @@ fn main() -> ExitCode {
     let now = unix_now();
     let items = entries.iter().map(|entry| item(entry, history.weight(&entry.id, now))).collect();
     let configured_theme = config.icons.theme.clone();
-    let mut launcher =
-        Launcher::new(items).with_style(config.style()).with_icons(move |size, scale| {
+    let mut launcher = Launcher::new(items)
+        .with_style(config.style())
+        .with_fallback_font(config.fallback_font())
+        .with_icons(move |size, scale| {
             let theme = configured_theme.unwrap_or_else(|| {
                 icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme)
             });

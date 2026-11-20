@@ -73,6 +73,12 @@ dim_text = "#9a9eaa"
 [icons]
 # theme = "Papirus-Dark"   # detected from GTK settings when unset
 
+[fonts]
+# For characters the built-in fonts lack (Chinese, Japanese, Thai, …). When unset,
+# fc-match finds one, only once such a character is on screen.
+# fallback = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+fallback_index = 0   # the face inside a .ttc collection
+
 [launch]
 # terminal = ["foot"]      # for Terminal=true apps; the app's command is appended
 ```

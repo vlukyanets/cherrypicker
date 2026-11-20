@@ -14,6 +14,7 @@ pub struct Config {
     pub list: List,
     pub colors: Colors,
     pub icons: Icons,
+    pub fonts: Fonts,
     pub launch: Launch,
 }
 
@@ -57,6 +58,16 @@ pub struct Colors {
 pub struct Icons {
     /// The icon theme; detected from GTK's settings when unset.
     pub theme: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Fonts {
+    /// The font for characters the built-in fonts lack (CJK, …); found with
+    /// `fc-match` when unset.
+    pub fallback: Option<PathBuf>,
+    /// The face inside `fallback` when it is a collection (`.ttc`).
+    pub fallback_index: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -146,6 +157,10 @@ impl Config {
         }
     }
 
+    pub fn fallback_font(&self) -> Option<(PathBuf, u32)> {
+        Some((self.fonts.fallback.clone()?, self.fonts.fallback_index))
+    }
+
     /// The window size, never smaller than what fits the search field and a few rows.
     pub fn window_size(&self) -> (u32, u32) {
         (self.window.width.max(240), self.window.height.max(160))
@@ -216,6 +231,10 @@ mod tests {
             [icons]
             theme = "Papirus-Dark"
 
+            [fonts]
+            fallback = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+            fallback_index = 6
+
             [launch]
             terminal = ["foot"]
             "##,
@@ -232,6 +251,10 @@ mod tests {
         assert_eq!(style.text, Style::default().text);
         assert_eq!(config.icons.theme.as_deref(), Some("Papirus-Dark"));
         assert_eq!(config.launch.terminal, Some(vec!["foot".to_string()]));
+        assert_eq!(
+            config.fallback_font(),
+            Some((PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"), 6))
+        );
     }
 
     #[test]

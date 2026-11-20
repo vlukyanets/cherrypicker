@@ -42,6 +42,11 @@ pub enum Flow {
 
 /// The content of the window, drawn every frame.
 pub trait View {
+    /// Called once with the context before the first frame: styles, options, fonts.
+    fn setup(&mut self, ctx: &egui::Context) {
+        let _ = ctx;
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow;
 }
 
@@ -116,6 +121,7 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
 
     let mut gfx = Graphics::new(&conn, &surface, logical_w * state.scale, logical_h * state.scale)?;
     let ctx = egui::Context::default();
+    view.setup(&ctx);
     // Work on other threads (icon loading) asks egui for a repaint; the waker gets the
     // loop out of `poll`. Delayed repaints (the cursor blink) need no waking: the loop
     // already sleeps until the delay from the frame's output.

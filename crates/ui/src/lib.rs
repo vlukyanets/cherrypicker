@@ -4,9 +4,11 @@
 //! For now: the layer surface, rendering, keyboard and pointer. IME, AccessKit, icons
 //! and the choice of output come later.
 
+mod fonts;
 mod icons;
 mod keys;
 pub mod launcher;
 mod shell;
 
+pub use fonts::FontFace;
 pub use shell::{Flow, ShellError, View, run};
