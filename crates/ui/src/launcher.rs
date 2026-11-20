@@ -23,11 +23,15 @@ pub struct Launcher {
     /// Row in `results`.
     selected: usize,
     scroll_to_selected: bool,
+    /// How far the list is scrolled, for tests.
+    scroll_offset: f32,
     chosen: Option<usize>,
     styled: bool,
 }
 
 const ROW_HEIGHT: f32 = 48.0;
+/// How many rows one wheel notch scrolls.
+const ROWS_PER_NOTCH: f32 = 2.0;
 const QUERY_SIZE: f32 = 20.0;
 const TITLE_SIZE: f32 = 16.0;
 const DETAIL_SIZE: f32 = 13.0;
@@ -47,6 +51,7 @@ impl Launcher {
             results,
             selected: 0,
             scroll_to_selected: false,
+            scroll_offset: 0.0,
             chosen: None,
             styled: false,
         }
@@ -79,6 +84,9 @@ impl View for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
         if !self.styled {
             ui.ctx().set_visuals(egui::Visuals::dark());
+            ui.ctx().options_mut(|options| {
+                options.input_options.line_scroll_speed = ROW_HEIGHT * ROWS_PER_NOTCH;
+            });
             self.styled = true;
         }
         let page = ((ui.available_height() / ROW_HEIGHT) as isize - 2).max(1);
@@ -145,7 +153,7 @@ impl View for Launcher {
                     });
                     return;
                 }
-                egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
+                let scrolled = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for (row, &index) in self.results.iter().enumerate() {
                         let item = &self.items[index];
                         let (rect, response) = ui.allocate_exact_size(
@@ -198,6 +206,7 @@ impl View for Launcher {
                         }
                     }
                 });
+                self.scroll_offset = scrolled.state.clamped_offset().y;
                 self.scroll_to_selected = false;
             });
         if let Some(index) = clicked {
@@ -205,5 +214,65 @@ impl View for Launcher {
             return Flow::Exit;
         }
         Flow::Continue
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_frame(
+        ctx: &egui::Context,
+        launcher: &mut Launcher,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 440.0))),
+            time: Some(time),
+            events,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            launcher.ui(ui);
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn one_wheel_notch_scrolls_two_rows() {
+        let items = (0..50)
+            .map(|i| Item {
+                title: format!("App {i}"),
+                detail: None,
+                haystack: Haystack::new("app", []),
+            })
+            .collect();
+        let mut launcher = Launcher::new(items);
+        let ctx = egui::Context::default();
+        run_frame(
+            &ctx,
+            &mut launcher,
+            0.0,
+            vec![egui::Event::PointerMoved(egui::pos2(300.0, 200.0))],
+        );
+        let notch = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+        run_frame(&ctx, &mut launcher, 0.016, vec![notch]);
+        // egui eases a notch in over a few frames.
+        for frame in 2..60 {
+            run_frame(&ctx, &mut launcher, frame as f64 * 0.016, Vec::new());
+        }
+        let expected = ROW_HEIGHT * ROWS_PER_NOTCH;
+        assert!(
+            (launcher.scroll_offset - expected).abs() < 0.5,
+            "scrolled {}",
+            launcher.scroll_offset
+        );
     }
 }

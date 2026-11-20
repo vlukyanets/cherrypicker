@@ -87,7 +87,8 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
         ShellError::new("bind the layer shell (the compositor must support wlr-layer-shell)", e)
     })?;
     // Without a seat there is no input, but the window can still be shown.
-    let _seat: Option<WlSeat> = globals.bind(&qh, 1..=7, ()).ok();
+    // Version 8 brings axis_value120: wheel notches apart from pixel distances.
+    let _seat: Option<WlSeat> = globals.bind(&qh, 1..=9, ()).ok();
     let cursor_shape: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
 
     let mut state = State::new(cursor_shape);
@@ -197,6 +198,19 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
     surface.destroy();
     let _ = conn.flush();
     Ok(())
+}
+
+/// The scroll of one pointer frame for egui. A wheel sends both notches and a pixel
+/// distance for the same motion; the notches win, and the view decides how far a notch
+/// goes. Touchpads send only pixels.
+fn wheel_delta(value120: i32, pixels: f64) -> Option<(egui::MouseWheelUnit, f32)> {
+    if value120 != 0 {
+        Some((egui::MouseWheelUnit::Line, value120 as f32 / 120.0))
+    } else if pixels != 0.0 {
+        Some((egui::MouseWheelUnit::Point, pixels as f32))
+    } else {
+        None
+    }
 }
 
 /// Waits until the fd is readable or the timeout passes. `None` waits forever.
@@ -329,6 +343,10 @@ struct State {
     events: Vec<egui::Event>,
     modifiers: egui::Modifiers,
     pointer: egui::Pos2,
+    /// Scrolling within the current `wl_pointer.frame`: wheel notches in 1/120ths
+    /// and the distance in surface pixels (what touchpads send).
+    scroll_value120: i32,
+    scroll_pixels: f64,
     cursor_shape: Option<WpCursorShapeManagerV1>,
     cursor_device: Option<WpCursorShapeDeviceV1>,
     xkb_context: xkb::Context,
@@ -351,6 +369,8 @@ impl State {
             events: Vec::new(),
             modifiers: egui::Modifiers::NONE,
             pointer: egui::Pos2::ZERO,
+            scroll_value120: 0,
+            scroll_pixels: 0.0,
             cursor_shape,
             cursor_device: None,
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
@@ -605,9 +625,31 @@ impl Dispatch<WlPointer, ()> for State {
                 value,
                 ..
             } => {
+                state.scroll_pixels += value;
+                return;
+            }
+            wl_pointer::Event::AxisValue120 {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                value120,
+            } => {
+                state.scroll_value120 += value120;
+                return;
+            }
+            // Before wl_pointer version 8, wheels report whole notches here.
+            wl_pointer::Event::AxisDiscrete {
+                axis: WEnum::Value(wl_pointer::Axis::VerticalScroll),
+                discrete,
+            } => {
+                state.scroll_value120 += discrete * 120;
+                return;
+            }
+            wl_pointer::Event::Frame => {
+                let (value120, pixels) = (state.scroll_value120, state.scroll_pixels);
+                (state.scroll_value120, state.scroll_pixels) = (0, 0.0);
+                let Some((unit, delta)) = wheel_delta(value120, pixels) else { return };
                 state.events.push(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(0.0, -value as f32),
+                    unit,
+                    delta: egui::vec2(0.0, -delta),
                     phase: egui::TouchPhase::Move,
                     source: egui::MouseWheelSource::Wheel,
                     modifiers: state.modifiers,
@@ -616,5 +658,18 @@ impl Dispatch<WlPointer, ()> for State {
             _ => return,
         }
         state.dirty = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_notches_win_over_pixels() {
+        assert_eq!(wheel_delta(120, 15.0), Some((egui::MouseWheelUnit::Line, 1.0)));
+        assert_eq!(wheel_delta(-60, -7.5), Some((egui::MouseWheelUnit::Line, -0.5)));
+        assert_eq!(wheel_delta(0, 3.25), Some((egui::MouseWheelUnit::Point, 3.25)));
+        assert_eq!(wheel_delta(0, 0.0), None);
     }
 }
