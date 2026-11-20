@@ -10,6 +10,16 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 # internal
 cherrypicker-desktop = { path = "crates/desktop" }
+cherrypicker-match = { path = "crates/match" }
 
 # other
 tempfile = "3.27"
+egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+egui_glow = { version = "0.37", default-features = false }
+wayland-client = "0.31.15"
+wayland-protocols = { version = "0.32.13", features = ["client", "staging", "unstable"] }
+wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
+wayland-egl = "0.32.11"
+khronos-egl = { version = "6", features = ["static"] }
+xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm"] }

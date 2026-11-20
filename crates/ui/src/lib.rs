@@ -1,1 +1,11 @@
-//! Layer-shell surface, egui rendering, keyboard (xkb) and text-input-v3 (IME).
+//! Wayland client (layer-shell, outputs, scale), EGL + egui, keyboard (xkb),
+//! text-input-v3 (IME) and AccessKit.
+//!
+//! For now: the layer surface, rendering, keyboard and pointer. IME, AccessKit, icons
+//! and the choice of output come later.
+
+mod keys;
+pub mod launcher;
+mod shell;
+
+pub use shell::{Flow, ShellError, View, run};
