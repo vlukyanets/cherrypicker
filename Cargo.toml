@@ -30,3 +30,11 @@ xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] 
 zbus = { version = "6.4", default-features = false, features = ["default-rt", "proxy"] }
 resvg = { version = "0.50", default-features = false }
 rustix = { version = "1.1.6", features = ["event", "fs", "mm", "pipe"] }
+
+# A launcher is started often and should be small: no symbols, whole-program
+# optimisation, no unwinding (nothing catches panics; a panic ends the launcher).
+[profile.release]
+strip = true
+lto = "fat"
+codegen-units = 1
+panic = "abort"
