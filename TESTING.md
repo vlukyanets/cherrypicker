@@ -8,6 +8,13 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
+Tests that need a user systemd and a session bus (starting apps in their own scope)
+are ignored by default; on a desktop, run them with:
+
+```sh
+cargo test -p cherrypicker-launch -- --ignored
+```
+
 ## By hand
 
 The window needs a real compositor. Run `cargo run --release` from a terminal and check:
@@ -21,7 +28,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 4. Up/Down and Page Up/Page Down move the selection and keep it in view; the mouse
    wheel scrolls.
 5. Enter starts the selected app and the launcher closes; so does a click on a row.
-6. A `Terminal=true` app (btop, htop) opens in a terminal.
+6. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
+   scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
+   running after `pkill cherrypicker`.
 7. Escape closes the launcher without starting anything.
 8. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
    the next time it is near the top of the list.

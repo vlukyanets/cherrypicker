@@ -41,6 +41,14 @@ binds {
 }
 ```
 
+## Starting apps
+
+Every app starts in its own systemd scope (`app-cherrypicker-<app>-<pid>.scope` in
+`app.slice`), so it is not part of the launcher: a crash or an out-of-memory kill of
+one does not take the other down, and `systemctl --user` shows the app by name. Without
+a user systemd, apps still start, just without a scope. The compositor gets an
+activation token, so the new window gets focus.
+
 ## Settings
 
 Optional, in `~/.config/cherrypicker/config.toml` (or under `$XDG_CONFIG_HOME`). Every

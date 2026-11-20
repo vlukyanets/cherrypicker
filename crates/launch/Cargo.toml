@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 cherrypicker-desktop.workspace = true
+zbus.workspace = true
+rustix.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -27,5 +27,6 @@ wayland-protocols-wlr = { version = "0.3.12", features = ["client"] }
 wayland-egl = "0.32.11"
 khronos-egl = { version = "6", features = ["static"] }
 xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] }
+zbus = { version = "6.4", default-features = false, features = ["default-rt", "proxy"] }
 resvg = { version = "0.50", default-features = false }
 rustix = { version = "1.1.6", features = ["event", "fs", "mm", "pipe"] }

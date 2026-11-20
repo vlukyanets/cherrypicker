@@ -4,6 +4,8 @@
 //! For now: the command line (with a terminal for `Terminal=true`) and a detached
 //! process in its own process group. Scopes and activation tokens come later.
 
+pub mod scope;
+
 use std::fmt;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -87,18 +89,59 @@ pub fn command(
 /// and `DESKTOP_STARTUP_ID` (startup notification, read by older toolkits).
 const TOKEN_VARIABLES: [&str; 2] = ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"];
 
+/// The systemd scope to start an app in.
+#[derive(Debug, Clone, Copy)]
+pub struct Scope<'a> {
+    /// The app id: the desktop file ID without `.desktop`.
+    pub app_id: &'a str,
+    /// Shown by `systemctl --user status`; the app's name.
+    pub description: &'a str,
+}
+
+/// What happened besides the app starting.
+#[derive(Debug, Default)]
+pub struct Launched {
+    /// Why the app could not be put into its own scope; it runs anyway.
+    pub scope_error: Option<String>,
+}
+
+/// Holds the process until the scope is set up, then becomes the app in place (`exec`
+/// keeps the PID, so the app starts inside the scope). `read` also returns at EOF, so
+/// the app starts even if the launcher dies first.
+const GATE_SCRIPT: &str = r#"read -r _; exec "$0" "$@" </dev/null"#;
+
 /// Starts `argv` detached: its own process group, no stdio. The launcher exits right
 /// after, so the child is not waited for. `activation_token` lets the compositor focus
 /// the app's window; without one, a token the launcher itself was started with is not
 /// passed on (it was meant for the launcher).
+///
+/// With a `scope`, the app is started through a `/bin/sh` gate that waits until systemd
+/// has moved it into its own scope, so the app never runs as part of the launcher; if
+/// that fails, it starts anyway and the reason is in [`Launched::scope_error`]. (Waiting
+/// in `pre_exec` instead would deadlock: `Command::spawn` waits for the `exec`.)
 pub fn spawn(
     argv: &[String],
     working_dir: Option<&str>,
     activation_token: Option<&str>,
-) -> Result<(), LaunchError> {
+    scope: Option<Scope<'_>>,
+) -> Result<Launched, LaunchError> {
     let (program, args) = argv.split_first().ok_or(LaunchError::Exec(ExecError::Empty))?;
-    let mut command = Command::new(program);
-    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let gate = match scope {
+        Some(_) => Some(
+            rustix::pipe::pipe_with(rustix::pipe::PipeFlags::CLOEXEC)
+                .map_err(|error| LaunchError::Spawn(error.into()))?,
+        ),
+        None => None,
+    };
+    let mut command = match &gate {
+        Some(_) => {
+            let mut command = Command::new("/bin/sh");
+            command.arg("-c").arg(GATE_SCRIPT).arg(program);
+            command
+        }
+        None => Command::new(program),
+    };
+    command.args(args).stdout(Stdio::null()).stderr(Stdio::null());
     std::os::unix::process::CommandExt::process_group(&mut command, 0);
     for variable in TOKEN_VARIABLES {
         match activation_token {
@@ -109,7 +152,22 @@ pub fn spawn(
     if let Some(dir) = working_dir.filter(|dir| Path::new(dir).is_dir()) {
         command.current_dir(dir);
     }
-    command.spawn().map(drop).map_err(LaunchError::Spawn)
+    let (Some(scope), Some((gate_read, gate_write))) = (scope, gate) else {
+        command.stdin(Stdio::null()).spawn().map_err(LaunchError::Spawn)?;
+        return Ok(Launched::default());
+    };
+    let child = command.stdin(Stdio::from(gate_read)).spawn().map_err(LaunchError::Spawn)?;
+    let pid = child.id();
+    let unit = scope::unit_name(scope.app_id, pid);
+    let scope_error = match scope::start(&unit, scope.description, pid) {
+        Ok(()) if scope::wait_until_in(&unit, pid) => None,
+        Ok(()) => Some(format!("{unit} was created but the app did not move into it in time")),
+        Err(error) => Some(error),
+    };
+    // Opens the gate; closing our end right after also means EOF for the `read`.
+    let _ = rustix::io::write(&gate_write, b"\n");
+    drop(gate_write);
+    Ok(Launched { scope_error })
 }
 
 #[cfg(test)]
@@ -165,7 +223,7 @@ mod tests {
         let script =
             format!("echo \"$XDG_ACTIVATION_TOKEN|$DESKTOP_STARTUP_ID|$PWD\" > {}", out.display());
         let argv = ["sh".to_string(), "-c".to_string(), script];
-        spawn(&argv, Some("/"), token).expect("spawned");
+        spawn(&argv, Some("/"), token, None).expect("spawned");
         // The child is detached; wait for its file instead of for the child.
         for _ in 0..200 {
             if let Ok(text) = std::fs::read_to_string(&out)
@@ -186,6 +244,30 @@ mod tests {
         // and this one is sequential.
         unsafe { std::env::set_var("XDG_ACTIVATION_TOKEN", "stale") };
         assert_eq!(environment_of_child(None), "||/\n");
+    }
+
+    /// Needs a user systemd and a session bus; run with `--ignored` on a desktop.
+    #[test]
+    #[ignore = "needs a user systemd"]
+    fn the_app_is_in_its_scope_before_it_runs() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let out = dir.path().join("cgroup");
+        let script = format!("cat /proc/self/cgroup > {}.part && mv {0}.part {0}", out.display());
+        let argv = ["sh".to_string(), "-c".to_string(), script];
+        let scope = Scope { app_id: "cherrypicker-spawn-test", description: "cherrypicker test" };
+        let launched = spawn(&argv, None, None, Some(scope)).expect("spawned");
+        assert_eq!(launched.scope_error, None);
+        for _ in 0..200 {
+            if let Ok(cgroup) = std::fs::read_to_string(&out) {
+                assert!(
+                    cgroup.contains("/app.slice/app-cherrypicker-cherrypicker\\x2dspawn\\x2dtest-"),
+                    "{cgroup}"
+                );
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the child did not write its cgroup");
     }
 
     #[test]

@@ -10,6 +10,7 @@ use cherrypicker_desktop::program::find_program;
 use cherrypicker_index::{
     Environment, gsettings_icon_theme, icon_theme, load, load_history, save_history,
 };
+use cherrypicker_launch::Scope;
 use cherrypicker_match::Haystack;
 use cherrypicker_ui::launcher::{Item, Launcher};
 
@@ -62,16 +63,25 @@ fn main() -> ExitCode {
     };
     let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();
     let terminal = config.launch.terminal.as_deref();
+    let app_id = entry.id.strip_suffix(".desktop").unwrap_or(&entry.id);
+    let scope = Scope { app_id, description: &entry.name };
     let launched =
         cherrypicker_launch::command(entry, None, terminal, is_installed).and_then(|argv| {
             cherrypicker_launch::spawn(
                 &argv,
                 entry.working_dir.as_deref(),
                 exit.activation_token.as_deref(),
+                Some(scope),
             )
         });
     match launched {
-        Ok(()) => {
+        Ok(launched) => {
+            if let Some(error) = launched.scope_error {
+                eprintln!(
+                    "cherrypicker: {} runs without its own systemd scope: {error}",
+                    entry.name
+                );
+            }
             history.record_launch(&entry.id, unix_now());
             if let Some(path) = &history_path
                 && let Err(error) = save_history(path, &history, unix_now())
