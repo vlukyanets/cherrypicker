@@ -36,6 +36,9 @@ dependencies = [
 [[package]]
 name = "cherrypicker-launch"
 version = "0.1.0"
+dependencies = [
+ "cherrypicker-desktop",
+]
 
 [[package]]
 name = "cherrypicker-match"

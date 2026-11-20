@@ -1,2 +1,138 @@
 //! Launching apps so they never belong to the launcher: own systemd scope, clean env
 //! and fds, xdg-activation token, terminal apps, D-Bus activation.
+//!
+//! For now: the command line (with a terminal for `Terminal=true`) and a detached
+//! process in its own process group. Scopes and activation tokens come later.
+
+use std::fmt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+use cherrypicker_desktop::entry::{Action, DesktopEntry};
+use cherrypicker_desktop::exec::{self, ExecContext, ExecError};
+
+/// Terminals and how each takes a command, tried in this order. `xdg-terminal-exec`
+/// comes first: it is the standard way to honour the user's choice.
+const TERMINALS: [&[&str]; 9] = [
+    &["xdg-terminal-exec"],
+    &["kitty"],
+    &["foot"],
+    &["alacritty", "-e"],
+    &["wezterm", "start", "--"],
+    &["ghostty", "-e"],
+    &["konsole", "-e"],
+    &["gnome-terminal", "--"],
+    &["xterm", "-e"],
+];
+
+#[derive(Debug)]
+pub enum LaunchError {
+    /// The entry (or action) has no `Exec`; D-Bus activation is not supported yet.
+    NoExec,
+    Exec(ExecError),
+    /// `Terminal=true` but none of the known terminals is installed.
+    NoTerminal,
+    Spawn(std::io::Error),
+}
+
+impl fmt::Display for LaunchError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            LaunchError::NoExec => {
+                f.write_str("the app has no Exec line, and D-Bus activation is not supported yet")
+            }
+            LaunchError::Exec(error) => write!(f, "{error}"),
+            LaunchError::NoTerminal => {
+                f.write_str("the app needs a terminal; install xdg-terminal-exec")
+            }
+            LaunchError::Spawn(error) => write!(f, "could not start the app: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for LaunchError {}
+
+/// The command line for `entry`, or for one of its actions. `is_installed` tells whether
+/// a program is on `PATH`; it picks the terminal.
+pub fn command(
+    entry: &DesktopEntry,
+    action: Option<&Action>,
+    is_installed: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, LaunchError> {
+    let exec = match action {
+        Some(action) => action.exec.as_deref(),
+        None => entry.exec.as_deref(),
+    }
+    .ok_or(LaunchError::NoExec)?;
+    let location = entry.path.to_str();
+    let icon = action.and_then(|action| action.icon.as_deref()).or(entry.icon.as_deref());
+    let context = ExecContext { name: &entry.name, icon, location };
+    let argv = exec::expand(exec, &context).map_err(LaunchError::Exec)?;
+    if !entry.terminal {
+        return Ok(argv);
+    }
+    let terminal = TERMINALS
+        .iter()
+        .find(|terminal| is_installed(terminal[0]))
+        .ok_or(LaunchError::NoTerminal)?;
+    Ok(terminal.iter().map(|part| part.to_string()).chain(argv).collect())
+}
+
+/// Starts `argv` detached: its own process group, no stdio. The launcher exits right
+/// after, so the child is not waited for.
+pub fn spawn(argv: &[String], working_dir: Option<&str>) -> Result<(), LaunchError> {
+    let (program, args) = argv.split_first().ok_or(LaunchError::Exec(ExecError::Empty))?;
+    let mut command = Command::new(program);
+    command.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    if let Some(dir) = working_dir.filter(|dir| Path::new(dir).is_dir()) {
+        command.current_dir(dir);
+    }
+    command.spawn().map(drop).map_err(LaunchError::Spawn)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cherrypicker_desktop::locale::Locales;
+
+    fn entry(extra: &str) -> DesktopEntry {
+        let text = format!(
+            "[Desktop Entry]\nType=Application\nName=Top\nIcon=top-icon\nExec=btop --title %c %i %U\nActions=a;\n{extra}\n\
+             [Desktop Action a]\nName=A\nExec=btop --action\n"
+        );
+        DesktopEntry::parse(
+            &text,
+            "top.desktop",
+            Path::new("/apps/top.desktop"),
+            &Locales::default(),
+        )
+        .expect("valid entry")
+    }
+
+    #[test]
+    fn expands_the_exec_line() {
+        let argv = command(&entry(""), None, |_| false).expect("command");
+        assert_eq!(argv, ["btop", "--title", "Top", "--icon", "top-icon"]);
+    }
+
+    #[test]
+    fn uses_the_action_exec() {
+        let entry = entry("");
+        let argv = command(&entry, Some(&entry.actions[0]), |_| false).expect("command");
+        assert_eq!(argv, ["btop", "--action"]);
+    }
+
+    #[test]
+    fn wraps_terminal_apps_in_the_first_installed_terminal() {
+        let entry = entry("Terminal=true");
+        let argv = command(&entry, None, |program| program == "alacritty" || program == "xterm")
+            .expect("command");
+        assert_eq!(argv[..3], ["alacritty", "-e", "btop"]);
+        let argv =
+            command(&entry, None, |program| program == "xdg-terminal-exec" || program == "kitty")
+                .expect("command");
+        assert_eq!(argv[..2], ["xdg-terminal-exec", "btop"]);
+        assert!(matches!(command(&entry, None, |_| false), Err(LaunchError::NoTerminal)));
+    }
+}
