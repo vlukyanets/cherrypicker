@@ -27,6 +27,12 @@ use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::
     self, WpCursorShapeDeviceV1,
 };
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_manager_v1::WpCursorShapeManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1;
+use wayland_protocols::wp::fractional_scale::v1::client::wp_fractional_scale_v1::{
+    self, WpFractionalScaleV1,
+};
+use wayland_protocols::wp::viewporter::client::wp_viewport::WpViewport;
+use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
 };
@@ -42,6 +48,7 @@ use xkbcommon::xkb;
 use crate::clipboard::{self, OfferTypes};
 use crate::keys;
 use crate::raster::{self, Canvas, Textures};
+use crate::scale::{BufferScale, Scale};
 use crate::shm::{Buffers, Busy};
 
 /// What the view wants after a frame.
@@ -128,10 +135,20 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
     let data_manager: Option<WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
     let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
     let shm: WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| ShellError::new("bind wl_shm", e))?;
+    // Both or neither: a fractional scale is only usable with a viewport.
+    let fractional_manager: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
 
     let mut state = State::new(cursor_shape, data_manager);
     state.seat = seat;
     let surface = compositor.create_surface(&qh, ());
+    let (fractional, viewport) = match (&fractional_manager, &viewporter) {
+        (Some(manager), Some(viewporter)) => (
+            Some(manager.get_fractional_scale(&surface, &qh, ())),
+            Some(viewporter.get_viewport(&surface, &qh, ())),
+        ),
+        _ => (None, None),
+    };
     let layer = layer_shell.get_layer_surface(
         &surface,
         None,
@@ -181,7 +198,9 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         }
     });
     let start = Instant::now();
-    let mut applied_scale = state.scale;
+    let mut buffer_scale = BufferScale::default();
+    // The logical size the viewport maps the buffer to; `None` while it maps nothing.
+    let mut viewport_size: Option<(u32, u32)> = None;
     let mut repaint_at: Option<Instant> = Some(Instant::now());
     let mut exit = Exit::default();
 
@@ -203,17 +222,26 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         if let Some((w, h)) = state.size.filter(|&(w, h)| w > 0 && h > 0) {
             (logical_w, logical_h) = (w, h);
         }
-        if state.scale != applied_scale {
-            applied_scale = state.scale;
-            surface.set_buffer_scale(applied_scale as i32);
+        let scale = Scale::choose(state.fractional_scale, viewport.is_some(), state.scale);
+        if let Some(new) = buffer_scale.update(scale) {
+            surface.set_buffer_scale(new);
             state.dirty = true;
+        }
+        if let Some(viewport) = &viewport {
+            let wanted = matches!(scale, Scale::Fractional(_)).then_some((logical_w, logical_h));
+            if wanted != viewport_size {
+                let (w, h) = wanted.map_or((-1, -1), |(w, h)| (w as i32, h as i32));
+                viewport.set_destination(w, h);
+                viewport_size = wanted;
+                state.dirty = true;
+            }
         }
         let due = repaint_at.is_some_and(|at| at <= Instant::now());
         // Wait for the compositor's frame callback: drawing faster than the display
         // refreshes only burns CPU (egui animations ask for a frame right away).
         if (state.dirty || due) && !state.frame_pending {
             state.dirty = false;
-            let (pixel_w, pixel_h) = (logical_w * applied_scale, logical_h * applied_scale);
+            let (pixel_w, pixel_h) = scale.buffer_size((logical_w, logical_h));
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -225,7 +253,7 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
                 ..Default::default()
             };
             input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
-                Some(applied_scale as f32);
+                Some(scale.pixels_per_point());
             let mut flow = Flow::Continue;
             let mut output = ctx.run_ui(input, |ui| flow = view.ui(ui));
             if flow != Flow::Continue {
@@ -298,6 +326,12 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
     }
 
     buffers.destroy();
+    if let Some(viewport) = viewport {
+        viewport.destroy();
+    }
+    if let Some(fractional) = fractional {
+        fractional.destroy();
+    }
     layer.destroy();
     surface.destroy();
     let _ = conn.flush();
@@ -383,7 +417,10 @@ pub(crate) struct State {
     frame_pending: bool,
     /// The size from the last configure, in logical pixels.
     size: Option<(u32, u32)>,
+    /// The integer buffer scale the compositor prefers (`wl_surface` version 6).
     scale: u32,
+    /// The fractional scale in 120ths, from `wp_fractional_scale_v1`.
+    fractional_scale: Option<u32>,
     closed: bool,
     dirty: bool,
     events: Vec<egui::Event>,
@@ -422,6 +459,7 @@ impl State {
             frame_pending: false,
             size: None,
             scale: 1,
+            fractional_scale: None,
             closed: false,
             dirty: true,
             events: Vec::new(),
@@ -500,6 +538,25 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 
 delegate_noop!(State: ignore WlCompositor);
 delegate_noop!(State: ignore WlShm);
+delegate_noop!(State: ignore WpFractionalScaleManagerV1);
+delegate_noop!(State: ignore WpViewporter);
+delegate_noop!(State: ignore WpViewport);
+
+impl Dispatch<WpFractionalScaleV1, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            state.fractional_scale = Some(scale);
+            state.dirty = true;
+        }
+    }
+}
 delegate_noop!(State: ignore WlShmPool);
 
 impl Dispatch<WlBuffer, Busy> for State {

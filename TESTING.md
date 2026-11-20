@@ -20,7 +20,9 @@ cargo test -p cherrypicker-launch -- --ignored
 The window needs a real compositor. Run `cargo run --release` from a terminal and check:
 
 1. A dark panel opens in the middle of the screen with the search field focused and
-   the first app selected. Icons appear within a moment, from your icon theme.
+   the first app selected. Icons appear within a moment, from your icon theme. On an
+   output with a fractional scale (1.25, 1.5) the panel has the same size as on one
+   with scale 1, relative to other windows, and text and icons are sharp.
 2. Typing filters the list; Backspace held down repeats.
 3. Typing in another layout (e.g. Russian) enters that text; Ctrl+A still selects all.
    Ctrl+V pastes text copied elsewhere (try `printf 'fire\nfox' | wl-copy`: it

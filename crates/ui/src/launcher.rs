@@ -16,7 +16,8 @@ use crate::shell::{Flow, View};
 
 /// Finds the icon file of every item, in item order, for an icon of `size` logical pixels
 /// at an integer `scale`. Runs on a background thread: theme lookup takes a while.
-pub type IconSource = Box<dyn FnOnce(u32, u32) -> Vec<Option<PathBuf>> + Send>;
+/// Called again when the scale changes.
+pub type IconSource = Arc<dyn Fn(u32, u32) -> Vec<Option<PathBuf>> + Send + Sync>;
 
 /// One launchable item as the view shows it.
 #[derive(Debug, Clone)]
@@ -43,6 +44,8 @@ pub struct Launcher {
     scroll_offset: f32,
     chosen: Option<usize>,
     icon_source: Option<IconSource>,
+    /// The pixels per point the icons were (or are being) drawn for.
+    icon_scale: Option<f32>,
     /// Decoded icons arriving from the loading thread.
     icon_receiver: Option<Receiver<(usize, egui::ColorImage)>>,
     icons: Vec<Option<TextureHandle>>,
@@ -111,6 +114,7 @@ impl Launcher {
             scroll_offset: 0.0,
             chosen: None,
             icon_source: None,
+            icon_scale: None,
             icon_receiver: None,
             icons,
             style: Style::default(),
@@ -133,22 +137,28 @@ impl Launcher {
     /// Shows icons, found by `source` once the window knows its scale.
     pub fn with_icons(
         mut self,
-        source: impl FnOnce(u32, u32) -> Vec<Option<PathBuf>> + Send + 'static,
+        source: impl Fn(u32, u32) -> Vec<Option<PathBuf>> + Send + Sync + 'static,
     ) -> Launcher {
-        self.icon_source = Some(Box::new(source));
+        self.icon_source = Some(Arc::new(source));
         self
     }
 
     /// Finds and decodes the icons on a background thread, so the window shows at once
     /// and icons appear as they are ready.
+    /// Icons already shown stay until their replacements arrive. A previous loading
+    /// thread stops at its next icon, as nobody receives them any more.
     fn start_loading_icons(&mut self, ctx: &egui::Context, source: IconSource) {
-        let scale = ctx.pixels_per_point().ceil().max(1.0) as u32;
+        let pixels_per_point = ctx.pixels_per_point();
+        self.icon_scale = Some(pixels_per_point);
+        // Drawn at exactly the size shown (40 px for 32 at 1.25), from the theme's
+        // icon for the next integer scale, so it is scaled down, never up.
+        let theme_scale = pixels_per_point.ceil().max(1.0) as u32;
         let size = self.style.icon_size.round().max(1.0) as u32;
-        let pixels = size * scale;
+        let pixels = ((size as f32 * pixels_per_point).round() as u32).max(1);
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("icons".into()).spawn(move || {
-            let paths = source(size, scale);
+            let paths = source(size, theme_scale);
             for (index, path) in paths.into_iter().enumerate() {
                 let Some(image) = path.and_then(|path| icons::render(&path, pixels)) else {
                     continue;
@@ -208,7 +218,9 @@ impl View for Launcher {
 
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
         let style = self.style;
-        if let Some(source) = self.icon_source.take() {
+        if let Some(source) = self.icon_source.clone()
+            && self.icon_scale != Some(ui.ctx().pixels_per_point())
+        {
             self.start_loading_icons(ui.ctx(), source);
         }
         self.receive_icons(ui.ctx());

@@ -10,6 +10,7 @@ mod icons;
 mod keys;
 pub mod launcher;
 mod raster;
+mod scale;
 mod shell;
 mod shm;
 
