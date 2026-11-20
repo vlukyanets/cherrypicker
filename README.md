@@ -22,7 +22,8 @@ otherwise `hicolor`. PNG and SVG icons are shown; XPM and gzipped SVG are not.
 
 - A Wayland compositor with the wlr-layer-shell protocol (niri, Sway, Hyprland, river,
   KDE Plasma, …).
-- OpenGL ES 3 through EGL (Mesa), libwayland and libxkbcommon.
+- libxkbcommon. No GPU is used: the window is drawn on the CPU, which keeps memory
+  around 25 MB.
 - For apps with `Terminal=true`: `xdg-terminal-exec`, or one of kitty, foot, alacritty,
   wezterm, ghostty, konsole, gnome-terminal, xterm.
 

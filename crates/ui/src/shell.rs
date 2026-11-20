@@ -1,15 +1,13 @@
 //! The window: a layer-shell surface drawn with egui over EGL, fed with keyboard and
 //! pointer input. Our own client code on the raw protocol bindings, no toolkit.
 
-use std::ffi::c_void;
 use std::fmt;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui_glow::glow;
-use khronos_egl as egl;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
+use wayland_client::protocol::wl_buffer::{self, WlBuffer};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
 use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
@@ -19,11 +17,12 @@ use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::{self, WlSeat};
+use wayland_client::protocol::wl_shm::WlShm;
+use wayland_client::protocol::wl_shm_pool::WlShmPool;
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
 };
-use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     self, WpCursorShapeDeviceV1,
 };
@@ -42,6 +41,8 @@ use xkbcommon::xkb;
 
 use crate::clipboard::{self, OfferTypes};
 use crate::keys;
+use crate::raster::{self, Canvas, Textures};
+use crate::shm::{Buffers, Busy};
 
 /// What the view wants after a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,12 +95,12 @@ impl fmt::Display for ShellError {
 
 impl std::error::Error for ShellError {}
 
-/// `EGL_PLATFORM_WAYLAND_KHR`.
-const PLATFORM_WAYLAND: egl::Enum = 0x31D8;
-
 /// Evdev codes of the paste shortcuts: Ctrl+V and Shift+Insert.
 const KEY_V: u32 = 47;
 const KEY_INSERT: u32 = 110;
+
+/// The largest texture egui may make (its font atlas grows up to this).
+const MAX_TEXTURE_SIDE: usize = 4096;
 
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
@@ -126,6 +127,7 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
     // Without it there is no paste, nothing else is lost.
     let data_manager: Option<WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
     let activation: Option<XdgActivationV1> = globals.bind(&qh, 1..=1, ()).ok();
+    let shm: WlShm = globals.bind(&qh, 1..=1, ()).map_err(|e| ShellError::new("bind wl_shm", e))?;
 
     let mut state = State::new(cursor_shape, data_manager);
     state.seat = seat;
@@ -158,7 +160,8 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         (logical_w, logical_h) = (width, height);
     }
 
-    let mut gfx = Graphics::new(&conn, &surface, logical_w * state.scale, logical_h * state.scale)?;
+    let mut buffers = Buffers::new(shm);
+    let mut textures = Textures::default();
     let ctx = egui::Context::default();
     view.setup(&ctx);
     // Work on other threads (icon loading) asks egui for a repaint; the waker gets the
@@ -211,7 +214,6 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         if (state.dirty || due) && !state.frame_pending {
             state.dirty = false;
             let (pixel_w, pixel_h) = (logical_w * applied_scale, logical_h * applied_scale);
-            gfx.resize(pixel_w, pixel_h);
             let mut input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -219,13 +221,17 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
                 )),
                 time: Some(start.elapsed().as_secs_f64()),
                 events: std::mem::take(&mut state.events),
-                max_texture_side: Some(gfx.painter.max_texture_side()),
+                max_texture_side: Some(MAX_TEXTURE_SIDE),
                 ..Default::default()
             };
             input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point =
                 Some(applied_scale as f32);
             let mut flow = Flow::Continue;
-            let output = ctx.run_ui(input, |ui| flow = view.ui(ui));
+            let mut output = ctx.run_ui(input, |ui| flow = view.ui(ui));
+            if flow != Flow::Continue {
+                // The frame is not drawn; its texture updates are of no use any more.
+                output.textures_delta.clear();
+            }
             if flow == Flow::Exit {
                 break;
             }
@@ -236,16 +242,29 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
                 });
                 break;
             }
-            // Ask for the next frame callback before the swap commits this frame.
-            surface.frame(&qh, ());
-            state.frame_pending = true;
-            gfx.paint(
-                &ctx,
-                output.shapes,
-                output.pixels_per_point,
-                output.textures_delta,
-                [pixel_w, pixel_h],
-            )?;
+            textures.set(&output.textures_delta);
+            let primitives =
+                ctx.tessellate(std::mem::take(&mut output.shapes), output.pixels_per_point);
+            let (width, height) = (pixel_w as usize, pixel_h as usize);
+            match buffers.acquire(width, height, &qh) {
+                Some(slot) => {
+                    let pixels = slot.pixels();
+                    pixels.fill(0);
+                    let mut canvas = Canvas { pixels, width, height };
+                    raster::paint(&mut canvas, &primitives, &textures, output.pixels_per_point);
+                    surface.attach(Some(slot.buffer()), 0, 0);
+                    surface.damage_buffer(0, 0, pixel_w as i32, pixel_h as i32);
+                    // Ask for the next frame callback with this commit.
+                    surface.frame(&qh, ());
+                    state.frame_pending = true;
+                    surface.commit();
+                    slot.submit();
+                }
+                // Both buffers are still on screen; a release wakes the loop to retry.
+                None => state.dirty = true,
+            }
+            textures.free(&output.textures_delta);
+            output.textures_delta.clear();
             let delay = output
                 .viewport_output
                 .get(&egui::ViewportId::ROOT)
@@ -278,7 +297,7 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         }
     }
 
-    gfx.destroy();
+    buffers.destroy();
     layer.destroy();
     surface.destroy();
     let _ = conn.flush();
@@ -359,116 +378,7 @@ fn wait(wayland: impl AsFd, waker: impl AsFd, timeout: Option<Duration>) -> (boo
     (readable(&fds[0]), readable(&fds[1]))
 }
 
-struct Graphics {
-    egl: egl::Instance<egl::Static>,
-    display: egl::Display,
-    context: egl::Context,
-    surface: egl::Surface,
-    window: WlEglSurface,
-    painter: egui_glow::Painter,
-    size: (u32, u32),
-}
-
-impl Graphics {
-    fn new(
-        conn: &Connection,
-        wl_surface: &WlSurface,
-        pixel_w: u32,
-        pixel_h: u32,
-    ) -> Result<Graphics, ShellError> {
-        let egl = egl::Instance::new(egl::Static);
-        // SAFETY: the display pointer comes from the live connection, which outlives
-        // this EGL display (it is terminated in `destroy` before the connection drops).
-        let display = unsafe {
-            egl.get_platform_display(
-                PLATFORM_WAYLAND,
-                conn.backend().display_ptr().cast(),
-                &[egl::ATTRIB_NONE],
-            )
-        }
-        .map_err(|e| ShellError::new("open an EGL display", e))?;
-        egl.initialize(display).map_err(|e| ShellError::new("initialise EGL", e))?;
-        egl.bind_api(egl::OPENGL_ES_API).map_err(|e| ShellError::new("select OpenGL ES", e))?;
-        let attributes = [
-            egl::RED_SIZE,
-            8,
-            egl::GREEN_SIZE,
-            8,
-            egl::BLUE_SIZE,
-            8,
-            egl::ALPHA_SIZE,
-            8,
-            egl::SURFACE_TYPE,
-            egl::WINDOW_BIT,
-            egl::RENDERABLE_TYPE,
-            egl::OPENGL_ES3_BIT,
-            egl::NONE,
-        ];
-        let config = egl
-            .choose_first_config(display, &attributes)
-            .map_err(|e| ShellError::new("choose an EGL config", e))?
-            .ok_or_else(|| {
-                ShellError::new("choose an EGL config", "no RGBA8 OpenGL ES 3 config")
-            })?;
-        let context = egl
-            .create_context(display, config, None, &[egl::CONTEXT_MAJOR_VERSION, 3, egl::NONE])
-            .map_err(|e| ShellError::new("create an OpenGL ES 3 context", e))?;
-        let window = WlEglSurface::new(wl_surface.id(), pixel_w as i32, pixel_h as i32)
-            .map_err(|e| ShellError::new("create the EGL window", e))?;
-        // SAFETY: `window` is a valid wl_egl_window and is kept alive in `Graphics`
-        // until the EGL surface made from it is destroyed.
-        let surface = unsafe {
-            egl.create_window_surface(display, config, window.ptr() as egl::NativeWindowType, None)
-        }
-        .map_err(|e| ShellError::new("create the EGL surface", e))?;
-        egl.make_current(display, Some(surface), Some(surface), Some(context))
-            .map_err(|e| ShellError::new("activate the OpenGL context", e))?;
-        // Never block in swap_buffers: frames are only drawn when something changed.
-        let _ = egl.swap_interval(display, 0);
-        // SAFETY: the context is current on this thread, as glow requires.
-        let gl = unsafe {
-            glow::Context::from_loader_function(|name| {
-                egl.get_proc_address(name).map_or(std::ptr::null(), |f| f as *const c_void)
-            })
-        };
-        let painter = egui_glow::Painter::new(Arc::new(gl), "", None, false)
-            .map_err(|e| ShellError::new("set up the renderer", e))?;
-        Ok(Graphics { egl, display, context, surface, window, painter, size: (pixel_w, pixel_h) })
-    }
-
-    fn resize(&mut self, pixel_w: u32, pixel_h: u32) {
-        if self.size != (pixel_w, pixel_h) {
-            self.window.resize(pixel_w as i32, pixel_h as i32, 0, 0);
-            self.size = (pixel_w, pixel_h);
-        }
-    }
-
-    fn paint(
-        &mut self,
-        ctx: &egui::Context,
-        shapes: Vec<egui::epaint::ClippedShape>,
-        pixels_per_point: f32,
-        mut textures: egui::TexturesDelta,
-        size: [u32; 2],
-    ) -> Result<(), ShellError> {
-        let primitives = ctx.tessellate(shapes, pixels_per_point);
-        self.painter.clear(size, [0.0, 0.0, 0.0, 0.0]);
-        self.painter.paint_and_update_textures(size, pixels_per_point, &primitives, &mut textures);
-        self.egl
-            .swap_buffers(self.display, self.surface)
-            .map_err(|e| ShellError::new("present a frame", e))
-    }
-
-    fn destroy(mut self) {
-        self.painter.destroy();
-        let _ = self.egl.make_current(self.display, None, None, None);
-        let _ = self.egl.destroy_surface(self.display, self.surface);
-        let _ = self.egl.destroy_context(self.display, self.context);
-        let _ = self.egl.terminate(self.display);
-    }
-}
-
-struct State {
+pub(crate) struct State {
     /// A frame was drawn and the compositor has not asked for the next one yet.
     frame_pending: bool,
     /// The size from the last configure, in logical pixels.
@@ -589,6 +499,23 @@ impl Dispatch<WlRegistry, GlobalListContents> for State {
 }
 
 delegate_noop!(State: ignore WlCompositor);
+delegate_noop!(State: ignore WlShm);
+delegate_noop!(State: ignore WlShmPool);
+
+impl Dispatch<WlBuffer, Busy> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlBuffer,
+        event: wl_buffer::Event,
+        busy: &Busy,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_buffer::Event::Release = event {
+            busy.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
 
 impl Dispatch<WlCallback, ()> for State {
     fn event(

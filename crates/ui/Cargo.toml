@@ -7,12 +7,9 @@ license.workspace = true
 [dependencies]
 cherrypicker-match.workspace = true
 egui.workspace = true
-egui_glow.workspace = true
 wayland-client.workspace = true
 wayland-protocols.workspace = true
 wayland-protocols-wlr.workspace = true
-wayland-egl.workspace = true
-khronos-egl.workspace = true
 xkbcommon.workspace = true
 resvg.workspace = true
 rustix.workspace = true

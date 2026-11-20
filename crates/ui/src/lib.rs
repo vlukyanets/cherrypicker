@@ -9,7 +9,9 @@ mod fonts;
 mod icons;
 mod keys;
 pub mod launcher;
+mod raster;
 mod shell;
+mod shm;
 
 pub use fonts::FontFace;
 pub use shell::{Exit, Flow, ShellError, View, run};

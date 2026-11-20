@@ -10,8 +10,10 @@ below is the plan; update this file when the code diverges from it.
 ## Stack
 
 - Rust, edition 2024, stable toolchain (`rust-toolchain.toml`). Licence `MIT OR Apache-2.0`.
-- UI: egui (its AccessKit tree is exported over AT-SPI with `accesskit_unix`), drawn
-  with `egui_glow` on EGL.
+- UI: egui (its AccessKit tree is exported over AT-SPI with `accesskit_unix`), drawn on
+  the CPU by our own rasterizer (`crates/ui/src/raster.rs`) into `wl_shm` buffers. No
+  GL: EGL loads the GPU drivers, about 70 MB of memory for a window that redraws only
+  when something changes.
 - Wayland: our own client code on the raw protocol bindings (`wayland-client`,
   `wayland-protocols`, `wayland-protocols-wlr`) and `xkbcommon`. No client toolkits or
   windowing frameworks: no smithay-client-toolkit, winit, eframe, iced, GTK, Qt.
@@ -51,7 +53,7 @@ Linux only. No other platforms are a goal.
 | `crates/match` (`cherrypicker-match`) | Query normalisation, keyboard-layout transliteration, fuzzy scoring, frecency. Pure | — |
 | `crates/index` (`cherrypicker-index`) | Builds the entry list, on-disk cache and launch history, invalidation by mtime / inotify | desktop, match |
 | `crates/launch` (`cherrypicker-launch`) | Spawning: transient systemd scope over D-Bus, clean env and fds, xdg-activation token, terminal apps, D-Bus activation | desktop |
-| `crates/ui` (`cherrypicker-ui`) | Wayland client (layer-shell, outputs, scale), EGL + egui, keyboard (xkb), text-input-v3 (IME), AccessKit | match |
+| `crates/ui` (`cherrypicker-ui`) | Wayland client (layer-shell, outputs, scale), egui drawn on the CPU into `wl_shm`, keyboard (xkb), text-input-v3 (IME), AccessKit | match |
 | `bins/cherrypicker` | CLI, config, glue | all |
 
 Internal crates are added as dependencies when the code first uses them (cargo warns
