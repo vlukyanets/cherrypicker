@@ -8,4 +8,8 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+# internal
+cherrypicker-desktop = { path = "crates/desktop" }
+
+# other
 tempfile = "3.27"

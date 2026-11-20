@@ -28,6 +28,10 @@ dependencies = [
 [[package]]
 name = "cherrypicker-index"
 version = "0.1.0"
+dependencies = [
+ "cherrypicker-desktop",
+ "tempfile",
+]
 
 [[package]]
 name = "cherrypicker-launch"

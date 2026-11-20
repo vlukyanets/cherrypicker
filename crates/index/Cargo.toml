@@ -5,3 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cherrypicker-desktop.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
