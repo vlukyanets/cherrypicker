@@ -116,6 +116,22 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
 
     let mut gfx = Graphics::new(&conn, &surface, logical_w * state.scale, logical_h * state.scale)?;
     let ctx = egui::Context::default();
+    // Work on other threads (icon loading) asks egui for a repaint; the waker gets the
+    // loop out of `poll`. Delayed repaints (the cursor blink) need no waking: the loop
+    // already sleeps until the delay from the frame's output.
+    let waker = Arc::new(
+        rustix::event::eventfd(
+            0,
+            rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+        )
+        .map_err(|e| ShellError::new("create an eventfd", e))?,
+    );
+    let wake = Arc::clone(&waker);
+    ctx.set_request_repaint_callback(move |info| {
+        if info.delay.is_zero() {
+            let _ = rustix::io::write(&*wake, &1u64.to_ne_bytes());
+        }
+    });
     let start = Instant::now();
     let mut applied_scale = state.scale;
     let mut repaint_at: Option<Instant> = Some(Instant::now());
@@ -189,9 +205,15 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
         let wake = [repaint_at, state.repeat_at()].into_iter().flatten().min();
         if let Some(guard) = queue.prepare_read() {
             let timeout = wake.map(|wake| wake.saturating_duration_since(Instant::now()));
-            if wait_readable(guard.connection_fd(), timeout) {
+            let (readable, woken) = wait(guard.connection_fd(), waker.as_fd(), timeout);
+            if readable {
                 // A spurious wakeup reads nothing; that is not an error.
                 let _ = guard.read();
+            }
+            if woken {
+                let mut counter = [0u8; 8];
+                let _ = rustix::io::read(&*waker, &mut counter);
+                state.dirty = true;
             }
         }
     }
@@ -216,14 +238,23 @@ fn wheel_delta(value120: i32, pixels: f64) -> Option<(egui::MouseWheelUnit, f32)
     }
 }
 
-/// Waits until the fd is readable or the timeout passes. `None` waits forever.
-fn wait_readable(fd: impl AsFd, timeout: Option<Duration>) -> bool {
+/// Waits until the Wayland fd or the waker is readable, or the timeout passes (`None`
+/// waits forever). Returns which of the two became readable.
+fn wait(wayland: impl AsFd, waker: impl AsFd, timeout: Option<Duration>) -> (bool, bool) {
     let timeout = timeout.map(|timeout| rustix::event::Timespec {
         tv_sec: timeout.as_secs() as i64,
         tv_nsec: i64::from(timeout.subsec_nanos()),
     });
-    let mut fds = [rustix::event::PollFd::new(&fd, rustix::event::PollFlags::IN)];
-    rustix::event::poll(&mut fds, timeout.as_ref()).is_ok_and(|ready| ready > 0)
+    let mut fds = [
+        rustix::event::PollFd::new(&wayland, rustix::event::PollFlags::IN),
+        rustix::event::PollFd::new(&waker, rustix::event::PollFlags::IN),
+    ];
+    if !rustix::event::poll(&mut fds, timeout.as_ref()).is_ok_and(|ready| ready > 0) {
+        return (false, false);
+    }
+    let readable =
+        |fd: &rustix::event::PollFd<'_>| fd.revents().contains(rustix::event::PollFlags::IN);
+    (readable(&fds[0]), readable(&fds[1]))
 }
 
 struct Graphics {

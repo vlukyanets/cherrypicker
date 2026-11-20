@@ -4,8 +4,9 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use cherrypicker_desktop::entry::DesktopEntry;
+use cherrypicker_desktop::icon::{IconLookup, icon_dirs};
 use cherrypicker_desktop::program::find_program;
-use cherrypicker_index::{Environment, load};
+use cherrypicker_index::{Environment, gsettings_icon_theme, icon_theme, load};
 use cherrypicker_match::Haystack;
 use cherrypicker_ui::launcher::{Item, Launcher};
 
@@ -15,7 +16,15 @@ const HEIGHT: u32 = 440;
 fn main() -> ExitCode {
     let env = Environment::from_process();
     let entries = load(&env.data_dirs(), &env.locales(), &env.desktops(), env.path.as_deref());
-    let mut launcher = Launcher::new(entries.iter().map(item).collect());
+    let icon_names: Vec<Option<String>> = entries.iter().map(|entry| entry.icon.clone()).collect();
+    let icon_env = env.clone();
+    let mut launcher =
+        Launcher::new(entries.iter().map(item).collect()).with_icons(move |size, scale| {
+            let theme = icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme);
+            let lookup = IconLookup::new(icon_dirs(icon_env.home(), &icon_env.data_dirs()), &theme);
+            let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
+            icon_names.iter().map(find).collect()
+        });
     if let Err(error) = cherrypicker_ui::run(&mut launcher, WIDTH, HEIGHT) {
         eprintln!("cherrypicker: {error}");
         return ExitCode::FAILURE;

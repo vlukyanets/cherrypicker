@@ -2,9 +2,13 @@
 
 An application launcher for Wayland, written in Rust.
 
-Status: early development. It finds your applications, filters them as you type and
-starts the one you pick. Fuzzy matching, icons, input methods and screen reader
-support are not there yet.
+Status: early development. It finds your applications with their icons, filters them
+as you type and starts the one you pick. Fuzzy matching, input methods and screen
+reader support are not there yet.
+
+Icons come from your icon theme: `gtk-icon-theme-name` in GTK's `settings.ini`
+(`~/.config/gtk-4.0` or `gtk-3.0`), otherwise the GNOME setting read with `gsettings`,
+otherwise `hicolor`. PNG and SVG icons are shown; XPM and gzipped SVG are not.
 
 ## Requirements
 

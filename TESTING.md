@@ -13,7 +13,7 @@ cargo test --workspace --all-features
 The window needs a real compositor. Run `cargo run --release` from a terminal and check:
 
 1. A dark panel opens in the middle of the screen with the search field focused and
-   the first app selected.
+   the first app selected. Icons appear within a moment, from your icon theme.
 2. Typing filters the list; Backspace held down repeats.
 3. Typing in another layout (e.g. Russian) enters that text; Ctrl+A still selects all.
 4. Up/Down and Page Up/Page Down move the selection and keep it in view; the mouse
@@ -21,5 +21,6 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 5. Enter starts the selected app and the launcher closes; so does a click on a row.
 6. A `Terminal=true` app (btop, htop) opens in a terminal.
 7. Escape closes the launcher without starting anything.
-8. While the window is open and idle, the process uses no CPU:
+8. While the window is open and idle, even with the mouse over it, the process uses no
+   CPU:
    `awk '{print $14+$15}' /proc/$(pgrep -n cherrypicker)/stat` stays the same.

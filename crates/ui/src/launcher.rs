@@ -1,11 +1,20 @@
 //! The launcher view: a search field over a list of results.
 
+use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
+
 use cherrypicker_match::{Haystack, filter};
 use egui::{
-    Align2, Color32, CornerRadius, FontId, Key, Modifiers, RichText, Sense, Stroke, TextEdit, vec2,
+    Align2, Color32, CornerRadius, FontId, Key, Modifiers, Rect, RichText, Sense, Stroke, TextEdit,
+    TextureHandle, TextureOptions, pos2, vec2,
 };
 
+use crate::icons;
 use crate::shell::{Flow, View};
+
+/// Finds the icon file of every item, in item order, for an icon of `size` logical pixels
+/// at an integer `scale`. Runs on a background thread: theme lookup takes a while.
+pub type IconSource = Box<dyn FnOnce(u32, u32) -> Vec<Option<PathBuf>> + Send>;
 
 /// One launchable item as the view shows it.
 #[derive(Debug, Clone)]
@@ -27,9 +36,15 @@ pub struct Launcher {
     scroll_offset: f32,
     chosen: Option<usize>,
     styled: bool,
+    icon_source: Option<IconSource>,
+    /// Decoded icons arriving from the loading thread.
+    icon_receiver: Option<Receiver<(usize, egui::ColorImage)>>,
+    icons: Vec<Option<TextureHandle>>,
 }
 
 const ROW_HEIGHT: f32 = 48.0;
+const ICON_SIZE: f32 = 32.0;
+const ROW_PADDING: f32 = 12.0;
 /// How many rows one wheel notch scrolls.
 const ROWS_PER_NOTCH: f32 = 2.0;
 const QUERY_SIZE: f32 = 20.0;
@@ -45,6 +60,7 @@ const DETAIL: Color32 = Color32::from_rgb(0x9a, 0x9e, 0xaa);
 impl Launcher {
     pub fn new(items: Vec<Item>) -> Launcher {
         let results = (0..items.len()).collect();
+        let icons = vec![None; items.len()];
         Launcher {
             items,
             query: String::new(),
@@ -54,6 +70,53 @@ impl Launcher {
             scroll_offset: 0.0,
             chosen: None,
             styled: false,
+            icon_source: None,
+            icon_receiver: None,
+            icons,
+        }
+    }
+
+    /// Shows icons, found by `source` once the window knows its scale.
+    pub fn with_icons(
+        mut self,
+        source: impl FnOnce(u32, u32) -> Vec<Option<PathBuf>> + Send + 'static,
+    ) -> Launcher {
+        self.icon_source = Some(Box::new(source));
+        self
+    }
+
+    /// Finds and decodes the icons on a background thread, so the window shows at once
+    /// and icons appear as they are ready.
+    fn start_loading_icons(&mut self, ctx: &egui::Context, source: IconSource) {
+        let scale = ctx.pixels_per_point().ceil().max(1.0) as u32;
+        let pixels = ICON_SIZE as u32 * scale;
+        let (sender, receiver) = channel();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("icons".into()).spawn(move || {
+            let paths = source(ICON_SIZE as u32, scale);
+            for (index, path) in paths.into_iter().enumerate() {
+                let Some(image) = path.and_then(|path| icons::render(&path, pixels)) else {
+                    continue;
+                };
+                if sender.send((index, image)).is_err() {
+                    return;
+                }
+                ctx.request_repaint();
+            }
+        });
+        // Without the thread there are simply no icons.
+        if spawned.is_ok() {
+            self.icon_receiver = Some(receiver);
+        }
+    }
+
+    fn receive_icons(&mut self, ctx: &egui::Context) {
+        let Some(receiver) = &self.icon_receiver else { return };
+        while let Ok((index, image)) = receiver.try_recv() {
+            if let Some(slot) = self.icons.get_mut(index) {
+                *slot =
+                    Some(ctx.load_texture(format!("icon-{index}"), image, TextureOptions::LINEAR));
+            }
         }
     }
 
@@ -89,6 +152,10 @@ impl View for Launcher {
             });
             self.styled = true;
         }
+        if let Some(source) = self.icon_source.take() {
+            self.start_loading_icons(ui.ctx(), source);
+        }
+        self.receive_icons(ui.ctx());
         let page = ((ui.available_height() / ROW_HEIGHT) as isize - 2).max(1);
         let (escape, enter, up, down, page_up, page_down) = ui.input_mut(|input| {
             (
@@ -170,7 +237,15 @@ impl View for Launcher {
                         if let Some(fill) = fill {
                             ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
                         }
-                        let left = rect.left() + 12.0;
+                        let icon_rect = Rect::from_center_size(
+                            pos2(rect.left() + ROW_PADDING + ICON_SIZE / 2.0, rect.center().y),
+                            vec2(ICON_SIZE, ICON_SIZE),
+                        );
+                        if let Some(icon) = &self.icons[index] {
+                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                            ui.painter().image(icon.id(), icon_rect, uv, Color32::WHITE);
+                        }
+                        let left = icon_rect.right() + ROW_PADDING;
                         match &item.detail {
                             Some(detail) => {
                                 ui.painter().text(

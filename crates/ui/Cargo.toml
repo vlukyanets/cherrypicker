@@ -14,4 +14,8 @@ wayland-protocols-wlr.workspace = true
 wayland-egl.workspace = true
 khronos-egl.workspace = true
 xkbcommon.workspace = true
+resvg.workspace = true
 rustix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
