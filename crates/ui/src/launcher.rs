@@ -1,7 +1,9 @@
 //! The launcher view: a search field over a list of results.
 
 use cherrypicker_match::{Haystack, filter};
-use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Sense, Stroke, TextEdit, vec2};
+use egui::{
+    Align2, Color32, CornerRadius, FontId, Key, Modifiers, RichText, Sense, Stroke, TextEdit, vec2,
+};
 
 use crate::shell::{Flow, View};
 
@@ -26,6 +28,9 @@ pub struct Launcher {
 }
 
 const ROW_HEIGHT: f32 = 48.0;
+const QUERY_SIZE: f32 = 20.0;
+const TITLE_SIZE: f32 = 16.0;
+const DETAIL_SIZE: f32 = 13.0;
 const BACKGROUND: Color32 = Color32::from_rgb(0x1e, 0x1f, 0x24);
 const BORDER: Color32 = Color32::from_rgb(0x3a, 0x3c, 0x45);
 const SELECTED: Color32 = Color32::from_rgb(0x34, 0x4a, 0x7a);
@@ -114,8 +119,13 @@ impl View for Launcher {
                 ui.set_min_size(ui.available_size());
                 let field = ui.add(
                     TextEdit::singleline(&mut self.query)
-                        .hint_text("Search applications")
-                        .font(FontId::proportional(20.0))
+                        // The hint is laid out on its own and ignores `font`, so it
+                        // gets the same font explicitly.
+                        .hint_text(
+                            RichText::new("Search applications")
+                                .font(FontId::monospace(QUERY_SIZE)),
+                        )
+                        .font(FontId::monospace(QUERY_SIZE))
                         .desired_width(f32::INFINITY)
                         .margin(vec2(8.0, 8.0)),
                 );
@@ -126,7 +136,13 @@ impl View for Launcher {
                 ui.add_space(8.0);
                 if self.results.is_empty() {
                     ui.add_space(12.0);
-                    ui.vertical_centered(|ui| ui.colored_label(DETAIL, "No matching applications"));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No matching applications")
+                                .font(FontId::monospace(TITLE_SIZE))
+                                .color(DETAIL),
+                        )
+                    });
                     return;
                 }
                 egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
@@ -153,14 +169,14 @@ impl View for Launcher {
                                     egui::pos2(left, rect.top() + 15.0),
                                     Align2::LEFT_CENTER,
                                     &item.title,
-                                    FontId::proportional(16.0),
+                                    FontId::monospace(TITLE_SIZE),
                                     TITLE,
                                 );
                                 ui.painter().text(
                                     egui::pos2(left, rect.bottom() - 13.0),
                                     Align2::LEFT_CENTER,
                                     detail,
-                                    FontId::proportional(13.0),
+                                    FontId::monospace(DETAIL_SIZE),
                                     DETAIL,
                                 );
                             }
@@ -169,7 +185,7 @@ impl View for Launcher {
                                     egui::pos2(left, rect.center().y),
                                     Align2::LEFT_CENTER,
                                     &item.title,
-                                    FontId::proportional(16.0),
+                                    FontId::monospace(TITLE_SIZE),
                                     TITLE,
                                 );
                             }
