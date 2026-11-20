@@ -93,6 +93,7 @@ always opens.
 | typing | search (any keyboard layout) |
 | Up, Down, Ctrl+P, Ctrl+N | move the selection |
 | Page Up, Page Down | move by a page |
+| Ctrl+V, Shift+Insert | paste from the clipboard (line breaks become spaces) |
 | Enter, click | start the selected app |
 | Escape | close |
 

@@ -4,6 +4,7 @@
 //! For now: the layer surface, rendering, keyboard and pointer. IME, AccessKit, icons
 //! and the choice of output come later.
 
+mod clipboard;
 mod fonts;
 mod icons;
 mod keys;

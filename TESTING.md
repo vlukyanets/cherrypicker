@@ -16,6 +16,8 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    the first app selected. Icons appear within a moment, from your icon theme.
 2. Typing filters the list; Backspace held down repeats.
 3. Typing in another layout (e.g. Russian) enters that text; Ctrl+A still selects all.
+   Ctrl+V pastes text copied elsewhere (try `printf 'fire\nfox' | wl-copy`: it
+   becomes `fire fox`), in any layout.
 4. Up/Down and Page Up/Page Down move the selection and keep it in view; the mouse
    wheel scrolls.
 5. Enter starts the selected app and the launcher closes; so does a click on a row.

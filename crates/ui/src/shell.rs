@@ -12,12 +12,17 @@ use khronos_egl as egl;
 use wayland_client::globals::{GlobalListContents, registry_queue_init};
 use wayland_client::protocol::wl_callback::{self, WlCallback};
 use wayland_client::protocol::wl_compositor::WlCompositor;
+use wayland_client::protocol::wl_data_device::{self, WlDataDevice};
+use wayland_client::protocol::wl_data_device_manager::WlDataDeviceManager;
+use wayland_client::protocol::wl_data_offer::{self, WlDataOffer};
 use wayland_client::protocol::wl_keyboard::{self, WlKeyboard};
 use wayland_client::protocol::wl_pointer::{self, WlPointer};
 use wayland_client::protocol::wl_registry::WlRegistry;
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
+use wayland_client::{
+    Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop, event_created_child,
+};
 use wayland_egl::WlEglSurface;
 use wayland_protocols::wp::cursor_shape::v1::client::wp_cursor_shape_device_v1::{
     self, WpCursorShapeDeviceV1,
@@ -31,6 +36,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
 };
 use xkbcommon::xkb;
 
+use crate::clipboard::{self, OfferTypes};
 use crate::keys;
 
 /// What the view wants after a frame.
@@ -74,6 +80,10 @@ impl std::error::Error for ShellError {}
 /// `EGL_PLATFORM_WAYLAND_KHR`.
 const PLATFORM_WAYLAND: egl::Enum = 0x31D8;
 
+/// Evdev codes of the paste shortcuts: Ctrl+V and Shift+Insert.
+const KEY_V: u32 = 47;
+const KEY_INSERT: u32 = 110;
+
 const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
@@ -95,8 +105,10 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
     // Version 8 brings axis_value120: wheel notches apart from pixel distances.
     let _seat: Option<WlSeat> = globals.bind(&qh, 1..=9, ()).ok();
     let cursor_shape: Option<WpCursorShapeManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
+    // Without it there is no paste, nothing else is lost.
+    let data_manager: Option<WlDataDeviceManager> = globals.bind(&qh, 1..=3, ()).ok();
 
-    let mut state = State::new(cursor_shape);
+    let mut state = State::new(cursor_shape, data_manager);
     let surface = compositor.create_surface(&qh, ());
     let layer = layer_shell.get_layer_surface(
         &surface,
@@ -147,6 +159,13 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<(), ShellErro
             .dispatch_pending(&mut state)
             .map_err(|e| ShellError::new("handle Wayland events", e))?;
         state.fire_key_repeat(Instant::now());
+        if std::mem::take(&mut state.paste_requested)
+            && let Some(offer) = &state.selection
+            && let Some(text) = clipboard::read(&conn, offer).filter(|text| !text.is_empty())
+        {
+            state.events.push(egui::Event::Paste(text));
+            state.dirty = true;
+        }
         if state.closed {
             break;
         }
@@ -388,6 +407,11 @@ struct State {
     scroll_value120: i32,
     scroll_pixels: f64,
     cursor_shape: Option<WpCursorShapeManagerV1>,
+    data_manager: Option<WlDataDeviceManager>,
+    data_device: Option<WlDataDevice>,
+    /// What the clipboard holds now, as offered while we have keyboard focus.
+    selection: Option<WlDataOffer>,
+    paste_requested: bool,
     cursor_device: Option<WpCursorShapeDeviceV1>,
     xkb_context: xkb::Context,
     xkb_state: Option<xkb::State>,
@@ -399,7 +423,10 @@ struct State {
 }
 
 impl State {
-    fn new(cursor_shape: Option<WpCursorShapeManagerV1>) -> State {
+    fn new(
+        cursor_shape: Option<WpCursorShapeManagerV1>,
+        data_manager: Option<WlDataDeviceManager>,
+    ) -> State {
         State {
             frame_pending: false,
             size: None,
@@ -412,6 +439,10 @@ impl State {
             scroll_value120: 0,
             scroll_pixels: 0.0,
             cursor_shape,
+            data_manager,
+            data_device: None,
+            selection: None,
+            paste_requested: false,
             cursor_device: None,
             xkb_context: xkb::Context::new(xkb::CONTEXT_NO_FLAGS),
             xkb_state: None,
@@ -431,6 +462,11 @@ impl State {
                 repeat,
                 modifiers: self.modifiers,
             });
+        }
+        let paste = (self.modifiers.ctrl && !self.modifiers.shift && code == KEY_V)
+            || (self.modifiers.shift && !self.modifiers.ctrl && code == KEY_INSERT);
+        if pressed && paste {
+            self.paste_requested = true;
         }
         if pressed && !self.modifiers.ctrl && !self.modifiers.alt {
             let text = xkb_state.key_get_utf8(xkb::Keycode::new(code + 8));
@@ -487,6 +523,51 @@ impl Dispatch<WlCallback, ()> for State {
 delegate_noop!(State: ignore ZwlrLayerShellV1);
 delegate_noop!(State: ignore WpCursorShapeManagerV1);
 delegate_noop!(State: ignore WpCursorShapeDeviceV1);
+delegate_noop!(State: ignore WlDataDeviceManager);
+
+impl Dispatch<WlDataDevice, ()> for State {
+    fn event(
+        state: &mut Self,
+        _: &WlDataDevice,
+        event: wl_data_device::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            wl_data_device::Event::Selection { id } => {
+                if let Some(old) = state.selection.take() {
+                    old.destroy();
+                }
+                state.selection = id;
+            }
+            // Drag and drop is not supported; its offers are released at once.
+            wl_data_device::Event::Enter { id: Some(offer), .. } => offer.destroy(),
+            _ => {}
+        }
+    }
+
+    event_created_child!(State, WlDataDevice, [
+        wl_data_device::EVT_DATA_OFFER_OPCODE => (WlDataOffer, OfferTypes::default()),
+    ]);
+}
+
+impl Dispatch<WlDataOffer, OfferTypes> for State {
+    fn event(
+        _: &mut Self,
+        _: &WlDataOffer,
+        event: wl_data_offer::Event,
+        types: &OfferTypes,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_data_offer::Event::Offer { mime_type } = event
+            && let Ok(mut types) = types.0.lock()
+        {
+            types.push(mime_type);
+        }
+    }
+}
 
 impl Dispatch<WlSurface, ()> for State {
     fn event(
@@ -536,6 +617,12 @@ impl Dispatch<WlSeat, ()> for State {
         if let wl_seat::Event::Capabilities { capabilities: WEnum::Value(capabilities) } = event {
             if capabilities.contains(wl_seat::Capability::Keyboard) {
                 seat.get_keyboard(qh, ());
+                if state.data_device.is_none() {
+                    state.data_device = state
+                        .data_manager
+                        .as_ref()
+                        .map(|manager| manager.get_data_device(seat, qh, ()));
+                }
             }
             if capabilities.contains(wl_seat::Capability::Pointer) {
                 let pointer = seat.get_pointer(qh, ());

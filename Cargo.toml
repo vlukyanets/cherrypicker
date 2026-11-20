@@ -28,4 +28,4 @@ wayland-egl = "0.32.11"
 khronos-egl = { version = "6", features = ["static"] }
 xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] }
 resvg = { version = "0.50", default-features = false }
-rustix = { version = "1.1.6", features = ["event", "fs", "mm"] }
+rustix = { version = "1.1.6", features = ["event", "fs", "mm", "pipe"] }
