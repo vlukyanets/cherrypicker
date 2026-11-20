@@ -5,6 +5,7 @@
 use std::path::{Path, PathBuf};
 
 use cherrypicker_desktop::entry::DesktopEntry;
+use cherrypicker_desktop::keyfile::KeyFile;
 use cherrypicker_desktop::locale::Locales;
 use cherrypicker_desktop::program::find_program;
 use cherrypicker_desktop::scan;
@@ -15,6 +16,7 @@ pub struct Environment {
     pub home: Option<String>,
     pub xdg_data_home: Option<String>,
     pub xdg_data_dirs: Option<String>,
+    pub xdg_config_home: Option<String>,
     pub xdg_current_desktop: Option<String>,
     pub path: Option<String>,
     pub language: Option<String>,
@@ -30,6 +32,7 @@ impl Environment {
             home: var("HOME"),
             xdg_data_home: var("XDG_DATA_HOME"),
             xdg_data_dirs: var("XDG_DATA_DIRS"),
+            xdg_config_home: var("XDG_CONFIG_HOME"),
             xdg_current_desktop: var("XDG_CURRENT_DESKTOP"),
             path: var("PATH"),
             language: var("LANGUAGE"),
@@ -68,6 +71,52 @@ impl Environment {
     pub fn home(&self) -> Option<&Path> {
         self.home.as_deref().filter(|home| !home.is_empty()).map(Path::new)
     }
+
+    /// `XDG_CONFIG_HOME`, or `~/.config` when it is unset or empty.
+    pub fn config_home(&self) -> Option<PathBuf> {
+        match self.xdg_config_home.as_deref().filter(|dir| !dir.is_empty()) {
+            Some(dir) => Some(PathBuf::from(dir)),
+            None => self.home().map(|home| home.join(".config")),
+        }
+    }
+}
+
+/// The icon theme to use: `gtk-icon-theme-name` from GTK's `settings.ini` (GTK 4, then
+/// GTK 3), then what `gsettings` reports, then `hicolor`. The file comes first because it
+/// is what users of standalone compositors edit; GNOME-style setups keep the theme in
+/// gsettings only. `gsettings` is a function so it runs only when needed (it starts a
+/// process).
+pub fn icon_theme(
+    config_home: Option<&Path>,
+    gsettings: impl FnOnce() -> Option<String>,
+) -> String {
+    let from_file = config_home.and_then(|config| {
+        ["gtk-4.0", "gtk-3.0"].iter().find_map(|gtk| {
+            let text = std::fs::read_to_string(config.join(gtk).join("settings.ini")).ok()?;
+            KeyFile::parse(&text).group("Settings")?.string("gtk-icon-theme-name")
+        })
+    });
+    from_file
+        .or_else(gsettings)
+        .map(|theme| theme.trim().to_string())
+        .filter(|theme| !theme.is_empty())
+        .unwrap_or_else(|| "hicolor".to_string())
+}
+
+/// The icon theme in the GNOME settings, from `gsettings` (`'Adwaita'` → `Adwaita`).
+/// `None` when gsettings is missing or fails.
+pub fn gsettings_icon_theme() -> Option<String> {
+    let output = std::process::Command::new("gsettings")
+        .args(["get", "org.gnome.desktop.interface", "icon-theme"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(output.stdout).ok()?;
+    Some(text.trim().trim_matches('\'').to_string())
 }
 
 /// The applications to show, sorted by name. Entries that fail to read or parse, are
@@ -135,5 +184,22 @@ mod tests {
         let entries = load(&[user, system], &Locales::default(), &["niri"], Some("/usr/bin:/bin"));
         let names: Vec<&str> = entries.iter().map(|entry| entry.name.as_str()).collect();
         assert_eq!(names, ["Alpha", "Present", "zed"]);
+    }
+
+    #[test]
+    fn icon_theme_prefers_gtk_settings_then_gsettings_then_hicolor() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let config = root.path();
+        let no_gsettings = || None;
+        assert_eq!(icon_theme(Some(config), no_gsettings), "hicolor");
+        assert_eq!(icon_theme(Some(config), || Some("Adwaita".into())), "Adwaita");
+        assert_eq!(icon_theme(None, || Some("  ".into())), "hicolor");
+
+        write(&config.join("gtk-3.0/settings.ini"), "[Settings]\ngtk-icon-theme-name = Papirus\n");
+        assert_eq!(icon_theme(Some(config), || Some("Adwaita".into())), "Papirus");
+        write(&config.join("gtk-4.0/settings.ini"), "[Settings]\ngtk-theme-name = Adwaita-dark\n");
+        assert_eq!(icon_theme(Some(config), no_gsettings), "Papirus");
+        write(&config.join("gtk-4.0/settings.ini"), "[Settings]\ngtk-icon-theme-name=Breeze\n");
+        assert_eq!(icon_theme(Some(config), no_gsettings), "Breeze");
     }
 }
