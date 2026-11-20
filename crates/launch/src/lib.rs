@@ -52,11 +52,13 @@ impl fmt::Display for LaunchError {
 
 impl std::error::Error for LaunchError {}
 
-/// The command line for `entry`, or for one of its actions. `is_installed` tells whether
-/// a program is on `PATH`; it picks the terminal.
+/// The command line for `entry`, or for one of its actions. Terminal apps run in
+/// `terminal` (a command the app's command line is appended to) when given, otherwise
+/// in the first known terminal for which `is_installed` says yes.
 pub fn command(
     entry: &DesktopEntry,
     action: Option<&Action>,
+    terminal: Option<&[String]>,
     is_installed: impl Fn(&str) -> bool,
 ) -> Result<Vec<String>, LaunchError> {
     let exec = match action {
@@ -70,6 +72,9 @@ pub fn command(
     let argv = exec::expand(exec, &context).map_err(LaunchError::Exec)?;
     if !entry.terminal {
         return Ok(argv);
+    }
+    if let Some(terminal) = terminal.filter(|terminal| !terminal.is_empty()) {
+        return Ok(terminal.iter().cloned().chain(argv).collect());
     }
     let terminal = TERMINALS
         .iter()
@@ -112,27 +117,37 @@ mod tests {
 
     #[test]
     fn expands_the_exec_line() {
-        let argv = command(&entry(""), None, |_| false).expect("command");
+        let argv = command(&entry(""), None, None, |_| false).expect("command");
         assert_eq!(argv, ["btop", "--title", "Top", "--icon", "top-icon"]);
     }
 
     #[test]
     fn uses_the_action_exec() {
         let entry = entry("");
-        let argv = command(&entry, Some(&entry.actions[0]), |_| false).expect("command");
+        let argv = command(&entry, Some(&entry.actions[0]), None, |_| false).expect("command");
         assert_eq!(argv, ["btop", "--action"]);
     }
 
     #[test]
     fn wraps_terminal_apps_in_the_first_installed_terminal() {
         let entry = entry("Terminal=true");
-        let argv = command(&entry, None, |program| program == "alacritty" || program == "xterm")
-            .expect("command");
-        assert_eq!(argv[..3], ["alacritty", "-e", "btop"]);
         let argv =
-            command(&entry, None, |program| program == "xdg-terminal-exec" || program == "kitty")
+            command(&entry, None, None, |program| program == "alacritty" || program == "xterm")
                 .expect("command");
+        assert_eq!(argv[..3], ["alacritty", "-e", "btop"]);
+        let argv = command(&entry, None, None, |program| {
+            program == "xdg-terminal-exec" || program == "kitty"
+        })
+        .expect("command");
         assert_eq!(argv[..2], ["xdg-terminal-exec", "btop"]);
-        assert!(matches!(command(&entry, None, |_| false), Err(LaunchError::NoTerminal)));
+        assert!(matches!(command(&entry, None, None, |_| false), Err(LaunchError::NoTerminal)));
+    }
+
+    #[test]
+    fn a_configured_terminal_wins() {
+        let entry = entry("Terminal=true");
+        let terminal = ["foot".to_string(), "--app-id=tui".to_string()];
+        let argv = command(&entry, None, Some(&terminal), |_| true).expect("command");
+        assert_eq!(argv[..3], ["foot", "--app-id=tui", "btop"]);
     }
 }

@@ -41,6 +41,45 @@ binds {
 }
 ```
 
+## Settings
+
+Optional, in `~/.config/cherrypicker/config.toml` (or under `$XDG_CONFIG_HOME`). Every
+key has a default; this file lists them all:
+
+```toml
+[window]
+width = 640
+height = 440
+corner_radius = 14
+
+[text]
+query_size = 20
+title_size = 16
+detail_size = 13
+
+[list]
+row_height = 48
+icon_size = 32
+rows_per_notch = 2   # how far one mouse wheel notch scrolls
+
+[colors]             # "#rrggbb" or "#rrggbbaa"
+background = "#1e1f24"
+border = "#3a3c45"
+selected = "#344a7a"
+hovered = "#2a2c34"
+text = "#eceef2"
+dim_text = "#9a9eaa"
+
+[icons]
+# theme = "Papirus-Dark"   # detected from GTK settings when unset
+
+[launch]
+# terminal = ["foot"]      # for Terminal=true apps; the app's command is appended
+```
+
+A mistake in the file is reported on stderr and the defaults are used, so the launcher
+always opens.
+
 ## Keys
 
 | Key | Action |

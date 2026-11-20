@@ -45,22 +45,52 @@ pub struct Launcher {
     /// Decoded icons arriving from the loading thread.
     icon_receiver: Option<Receiver<(usize, egui::ColorImage)>>,
     icons: Vec<Option<TextureHandle>>,
+    style: Style,
 }
 
-const ROW_HEIGHT: f32 = 48.0;
-const ICON_SIZE: f32 = 32.0;
+/// Space between the row edge, the icon and the text.
 const ROW_PADDING: f32 = 12.0;
-/// How many rows one wheel notch scrolls.
-const ROWS_PER_NOTCH: f32 = 2.0;
-const QUERY_SIZE: f32 = 20.0;
-const TITLE_SIZE: f32 = 16.0;
-const DETAIL_SIZE: f32 = 13.0;
-const BACKGROUND: Color32 = Color32::from_rgb(0x1e, 0x1f, 0x24);
-const BORDER: Color32 = Color32::from_rgb(0x3a, 0x3c, 0x45);
-const SELECTED: Color32 = Color32::from_rgb(0x34, 0x4a, 0x7a);
-const HOVERED: Color32 = Color32::from_rgb(0x2a, 0x2c, 0x34);
-const TITLE: Color32 = Color32::from_rgb(0xec, 0xee, 0xf2);
-const DETAIL: Color32 = Color32::from_rgb(0x9a, 0x9e, 0xaa);
+/// Space between the title and the detail line.
+const LINE_GAP: f32 = 4.0;
+
+/// How the launcher looks; sizes in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Style {
+    pub row_height: f32,
+    pub icon_size: f32,
+    pub query_size: f32,
+    pub title_size: f32,
+    pub detail_size: f32,
+    /// How many rows one wheel notch scrolls.
+    pub rows_per_notch: f32,
+    pub corner_radius: u8,
+    pub background: Color32,
+    pub border: Color32,
+    pub selected: Color32,
+    pub hovered: Color32,
+    pub text: Color32,
+    pub dim_text: Color32,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style {
+            row_height: 48.0,
+            icon_size: 32.0,
+            query_size: 20.0,
+            title_size: 16.0,
+            detail_size: 13.0,
+            rows_per_notch: 2.0,
+            corner_radius: 14,
+            background: Color32::from_rgb(0x1e, 0x1f, 0x24),
+            border: Color32::from_rgb(0x3a, 0x3c, 0x45),
+            selected: Color32::from_rgb(0x34, 0x4a, 0x7a),
+            hovered: Color32::from_rgb(0x2a, 0x2c, 0x34),
+            text: Color32::from_rgb(0xec, 0xee, 0xf2),
+            dim_text: Color32::from_rgb(0x9a, 0x9e, 0xaa),
+        }
+    }
+}
 
 impl Launcher {
     pub fn new(items: Vec<Item>) -> Launcher {
@@ -82,7 +112,13 @@ impl Launcher {
             icon_source: None,
             icon_receiver: None,
             icons,
+            style: Style::default(),
         }
+    }
+
+    pub fn with_style(mut self, style: Style) -> Launcher {
+        self.style = style;
+        self
     }
 
     /// Shows icons, found by `source` once the window knows its scale.
@@ -98,11 +134,12 @@ impl Launcher {
     /// and icons appear as they are ready.
     fn start_loading_icons(&mut self, ctx: &egui::Context, source: IconSource) {
         let scale = ctx.pixels_per_point().ceil().max(1.0) as u32;
-        let pixels = ICON_SIZE as u32 * scale;
+        let size = self.style.icon_size.round().max(1.0) as u32;
+        let pixels = size * scale;
         let (sender, receiver) = channel();
         let ctx = ctx.clone();
         let spawned = std::thread::Builder::new().name("icons".into()).spawn(move || {
-            let paths = source(ICON_SIZE as u32, scale);
+            let paths = source(size, scale);
             for (index, path) in paths.into_iter().enumerate() {
                 let Some(image) = path.and_then(|path| icons::render(&path, pixels)) else {
                     continue;
@@ -152,10 +189,11 @@ impl Launcher {
 
 impl View for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
+        let style = self.style;
         if !self.styled {
             ui.ctx().set_visuals(egui::Visuals::dark());
             ui.ctx().options_mut(|options| {
-                options.input_options.line_scroll_speed = ROW_HEIGHT * ROWS_PER_NOTCH;
+                options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
             });
             self.styled = true;
         }
@@ -163,7 +201,7 @@ impl View for Launcher {
             self.start_loading_icons(ui.ctx(), source);
         }
         self.receive_icons(ui.ctx());
-        let page = ((ui.available_height() / ROW_HEIGHT) as isize - 2).max(1);
+        let page = ((ui.available_height() / style.row_height) as isize - 2).max(1);
         let (escape, enter, up, down, page_up, page_down) = ui.input_mut(|input| {
             (
                 input.consume_key(Modifiers::NONE, Key::Escape),
@@ -193,9 +231,9 @@ impl View for Launcher {
 
         let mut clicked = None;
         egui::Frame::new()
-            .fill(BACKGROUND)
-            .stroke(Stroke::new(1.0, BORDER))
-            .corner_radius(CornerRadius::same(14))
+            .fill(style.background)
+            .stroke(Stroke::new(1.0, style.border))
+            .corner_radius(CornerRadius::same(style.corner_radius))
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -205,9 +243,9 @@ impl View for Launcher {
                         // gets the same font explicitly.
                         .hint_text(
                             RichText::new("Search applications")
-                                .font(FontId::monospace(QUERY_SIZE)),
+                                .font(FontId::monospace(style.query_size)),
                         )
-                        .font(FontId::monospace(QUERY_SIZE))
+                        .font(FontId::monospace(style.query_size))
                         .desired_width(f32::INFINITY)
                         .margin(vec2(8.0, 8.0)),
                 );
@@ -221,8 +259,8 @@ impl View for Launcher {
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("No matching applications")
-                                .font(FontId::monospace(TITLE_SIZE))
-                                .color(DETAIL),
+                                .font(FontId::monospace(style.title_size))
+                                .color(style.dim_text),
                         )
                     });
                     return;
@@ -231,13 +269,13 @@ impl View for Launcher {
                     for (row, &index) in self.results.iter().enumerate() {
                         let item = &self.items[index];
                         let (rect, response) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), ROW_HEIGHT),
+                            vec2(ui.available_width(), style.row_height),
                             Sense::click(),
                         );
                         let fill = if row == self.selected {
-                            Some(SELECTED)
+                            Some(style.selected)
                         } else if response.hovered() {
-                            Some(HOVERED)
+                            Some(style.hovered)
                         } else {
                             None
                         };
@@ -245,38 +283,48 @@ impl View for Launcher {
                             ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
                         }
                         let icon_rect = Rect::from_center_size(
-                            pos2(rect.left() + ROW_PADDING + ICON_SIZE / 2.0, rect.center().y),
-                            vec2(ICON_SIZE, ICON_SIZE),
+                            pos2(
+                                rect.left() + ROW_PADDING + style.icon_size / 2.0,
+                                rect.center().y,
+                            ),
+                            vec2(style.icon_size, style.icon_size),
                         );
                         if let Some(icon) = &self.icons[index] {
                             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                             ui.painter().image(icon.id(), icon_rect, uv, Color32::WHITE);
                         }
                         let left = icon_rect.right() + ROW_PADDING;
+                        let title_font = FontId::monospace(style.title_size);
                         match &item.detail {
                             Some(detail) => {
+                                // Both lines together are centred in the row.
+                                let top = rect.center().y
+                                    - (style.title_size + LINE_GAP + style.detail_size) / 2.0;
                                 ui.painter().text(
-                                    egui::pos2(left, rect.top() + 15.0),
+                                    pos2(left, top + style.title_size / 2.0),
                                     Align2::LEFT_CENTER,
                                     &item.title,
-                                    FontId::monospace(TITLE_SIZE),
-                                    TITLE,
+                                    title_font,
+                                    style.text,
                                 );
                                 ui.painter().text(
-                                    egui::pos2(left, rect.bottom() - 13.0),
+                                    pos2(
+                                        left,
+                                        top + style.title_size + LINE_GAP + style.detail_size / 2.0,
+                                    ),
                                     Align2::LEFT_CENTER,
                                     detail,
-                                    FontId::monospace(DETAIL_SIZE),
-                                    DETAIL,
+                                    FontId::monospace(style.detail_size),
+                                    style.dim_text,
                                 );
                             }
                             None => {
                                 ui.painter().text(
-                                    egui::pos2(left, rect.center().y),
+                                    pos2(left, rect.center().y),
                                     Align2::LEFT_CENTER,
                                     &item.title,
-                                    FontId::monospace(TITLE_SIZE),
-                                    TITLE,
+                                    title_font,
+                                    style.text,
                                 );
                             }
                         }
@@ -351,7 +399,8 @@ mod tests {
         for frame in 2..60 {
             run_frame(&ctx, &mut launcher, frame as f64 * 0.016, Vec::new());
         }
-        let expected = ROW_HEIGHT * ROWS_PER_NOTCH;
+        let style = Style::default();
+        let expected = style.row_height * style.rows_per_notch;
         assert!(
             (launcher.scroll_offset - expected).abs() < 0.5,
             "scrolled {}",

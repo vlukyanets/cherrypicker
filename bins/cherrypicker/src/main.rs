@@ -13,11 +13,23 @@ use cherrypicker_index::{
 use cherrypicker_match::Haystack;
 use cherrypicker_ui::launcher::{Item, Launcher};
 
-const WIDTH: u32 = 640;
-const HEIGHT: u32 = 440;
+use crate::config::Config;
+
+mod config;
 
 fn main() -> ExitCode {
     let env = Environment::from_process();
+    let config = match env.config_home() {
+        Some(home) => {
+            let path = config::path(&home);
+            let (config, error) = Config::load(&path);
+            if let Some(error) = error {
+                eprintln!("cherrypicker: {}: {error}\nUsing the default settings.", path.display());
+            }
+            config
+        }
+        None => Config::default(),
+    };
     let entries = load(&env.data_dirs(), &env.locales(), &env.desktops(), env.path.as_deref());
     let icon_names: Vec<Option<String>> = entries.iter().map(|entry| entry.icon.clone()).collect();
     let icon_env = env.clone();
@@ -25,13 +37,18 @@ fn main() -> ExitCode {
     let mut history = history_path.as_deref().map(load_history).unwrap_or_default();
     let now = unix_now();
     let items = entries.iter().map(|entry| item(entry, history.weight(&entry.id, now))).collect();
-    let mut launcher = Launcher::new(items).with_icons(move |size, scale| {
-        let theme = icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme);
-        let lookup = IconLookup::new(icon_dirs(icon_env.home(), &icon_env.data_dirs()), &theme);
-        let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
-        icon_names.iter().map(find).collect()
-    });
-    if let Err(error) = cherrypicker_ui::run(&mut launcher, WIDTH, HEIGHT) {
+    let configured_theme = config.icons.theme.clone();
+    let mut launcher =
+        Launcher::new(items).with_style(config.style()).with_icons(move |size, scale| {
+            let theme = configured_theme.unwrap_or_else(|| {
+                icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme)
+            });
+            let lookup = IconLookup::new(icon_dirs(icon_env.home(), &icon_env.data_dirs()), &theme);
+            let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
+            icon_names.iter().map(find).collect()
+        });
+    let (width, height) = config.window_size();
+    if let Err(error) = cherrypicker_ui::run(&mut launcher, width, height) {
         eprintln!("cherrypicker: {error}");
         return ExitCode::FAILURE;
     }
@@ -39,7 +56,8 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
     let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();
-    let launched = cherrypicker_launch::command(entry, None, is_installed)
+    let terminal = config.launch.terminal.as_deref();
+    let launched = cherrypicker_launch::command(entry, None, terminal, is_installed)
         .and_then(|argv| cherrypicker_launch::spawn(&argv, entry.working_dir.as_deref()));
     match launched {
         Ok(()) => {

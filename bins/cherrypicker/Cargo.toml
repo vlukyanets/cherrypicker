@@ -10,3 +10,9 @@ cherrypicker-index.workspace = true
 cherrypicker-launch.workspace = true
 cherrypicker-match.workspace = true
 cherrypicker-ui.workspace = true
+egui.workspace = true
+serde.workspace = true
+toml.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
