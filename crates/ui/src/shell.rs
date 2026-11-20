@@ -139,7 +139,14 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         (),
     );
     layer.set_size(width, height);
-    layer.set_keyboard_interactivity(KeyboardInteractivity::Exclusive);
+    // On demand: the launcher has the keyboard while it is focused and gives it up when
+    // another window is clicked (to copy something there, say), instead of taking every
+    // key from every window. Before layer-shell version 4 only the exclusive grab exists.
+    layer.set_keyboard_interactivity(if layer_shell.version() >= 4 {
+        KeyboardInteractivity::OnDemand
+    } else {
+        KeyboardInteractivity::Exclusive
+    });
     surface.commit();
     while state.size.is_none() && !state.closed {
         queue

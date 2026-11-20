@@ -107,6 +107,10 @@ always opens.
 
 Shortcuts work by key position, so they work the same in any layout.
 
+The launcher does not take the keyboard from other windows: click another window to
+type or copy there, then click the launcher to go on (to paste what you copied, say).
+It stays open until you start an app or press Escape.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or

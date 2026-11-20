@@ -31,7 +31,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 6. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.
-7. Escape closes the launcher without starting anything.
+7. Escape closes the launcher without starting anything. With the launcher open, click
+   another window: it gets the keyboard (copy a word there with Ctrl+C); click the
+   launcher again and Ctrl+V pastes that word.
 8. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
    the next time it is near the top of the list.
 9. While the window is open and idle, even with the mouse over it, the process uses no
