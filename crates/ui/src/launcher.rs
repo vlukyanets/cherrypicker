@@ -35,6 +35,32 @@ pub struct Item {
     pub haystack: Haystack,
     /// The launch history weight; more used items rank higher.
     pub weight: f64,
+    /// The titles of the item's actions ("New Private Window"), listed on Tab.
+    pub actions: Vec<String>,
+}
+
+/// What the user picked: an item, or one of its actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Choice {
+    /// Index into the items.
+    pub item: usize,
+    /// Index into the item's actions.
+    pub action: Option<usize>,
+}
+
+/// The actions of one item, listed instead of the items.
+struct ActionList {
+    item: usize,
+    haystacks: Vec<Haystack>,
+    weights: Vec<f64>,
+    /// The item list's query and selected row, back when the actions are left.
+    query: String,
+    selected: usize,
+}
+
+/// The search field, to move its cursor when the list changes.
+fn field_id() -> egui::Id {
+    egui::Id::unique("query")
 }
 
 pub struct Launcher {
@@ -50,14 +76,16 @@ pub struct Launcher {
     haystacks: Vec<Haystack>,
     weights: Vec<f64>,
     query: String,
-    /// Indexes into `items`, best first.
+    /// Set while the actions of an item are listed.
+    actions_of: Option<ActionList>,
+    /// Indexes into `items` (or into the listed actions), best first.
     results: Vec<usize>,
     /// Row in `results`.
     selected: usize,
     scroll_to_selected: bool,
     /// How far the list is scrolled, for tests.
     scroll_offset: f32,
-    chosen: Option<usize>,
+    chosen: Option<Choice>,
     icon_source: Option<IconSource>,
     /// The pixels per point the icons were (or are being) drawn for.
     icon_scale: Option<f32>,
@@ -136,6 +164,7 @@ impl Launcher {
             haystacks: Vec::new(),
             weights: Vec::new(),
             query: String::new(),
+            actions_of: None,
             results: Vec::new(),
             selected: 0,
             scroll_to_selected: false,
@@ -251,15 +280,76 @@ impl Launcher {
         }
     }
 
-    /// The index of the item the user picked, once the view has exited.
-    pub fn chosen(&self) -> Option<usize> {
+    /// What the user picked, once the view has exited.
+    pub fn chosen(&self) -> Option<Choice> {
         self.chosen
     }
 
     fn refilter(&mut self) {
-        self.results = rank(&self.query, &self.haystacks, &self.weights);
+        self.results = match &self.actions_of {
+            Some(list) => rank(&self.query, &list.haystacks, &list.weights),
+            None => rank(&self.query, &self.haystacks, &self.weights),
+        };
         self.selected = 0;
         self.scroll_to_selected = true;
+    }
+
+    /// What the row stands for.
+    fn choice(&self, row: usize) -> Option<Choice> {
+        let &index = self.results.get(row)?;
+        Some(match &self.actions_of {
+            Some(list) => Choice { item: list.item, action: Some(index) },
+            None => Choice { item: index, action: None },
+        })
+    }
+
+    fn has_actions(&self, row: usize) -> bool {
+        self.actions_of.is_none()
+            && self.results.get(row).is_some_and(|&index| !self.items[index].actions.is_empty())
+    }
+
+    /// Lists the actions of the item in `row`, with a new query.
+    fn open_actions(&mut self, ctx: &egui::Context, row: usize) {
+        if !self.has_actions(row) {
+            return;
+        }
+        let item = self.results[row];
+        let haystacks: Vec<Haystack> =
+            self.items[item].actions.iter().map(|action| Haystack::new(action, [])).collect();
+        let weights = vec![0.0; haystacks.len()];
+        let query = std::mem::take(&mut self.query);
+        self.actions_of = Some(ActionList { item, haystacks, weights, query, selected: row });
+        self.refilter();
+        self.cursor_to_end(ctx);
+    }
+
+    /// Back to the items, with the query and the selection they had.
+    fn close_actions(&mut self, ctx: &egui::Context) {
+        let Some(list) = self.actions_of.take() else { return };
+        self.query = list.query;
+        self.refilter();
+        self.selected = list.selected.min(self.results.len().saturating_sub(1));
+        self.cursor_to_end(ctx);
+    }
+
+    fn cursor_to_end(&self, ctx: &egui::Context) {
+        let mut state = egui::text_edit::TextEditState::load(ctx, field_id()).unwrap_or_default();
+        let end = egui::text::CCursor::new(self.query.chars().count());
+        state.cursor.set_char_range(Some(egui::text::CCursorRange::one(end)));
+        state.store(ctx, field_id());
+    }
+
+    /// Where the cursor of the search field is, with no text selected: at the start,
+    /// at the end.
+    fn cursor_at_edges(&self, ctx: &egui::Context) -> (bool, bool) {
+        let len = self.query.chars().count();
+        let range = egui::text_edit::TextEditState::load(ctx, field_id())
+            .and_then(|state| state.cursor.char_range());
+        match range {
+            Some(range) if range.primary != range.secondary => (false, false),
+            Some(range) => (range.primary.index.0 == 0, range.primary.index.0 >= len),
+            None => (len == 0, true),
+        }
     }
 
     fn move_selection(&mut self, by: isize) {
@@ -296,9 +386,9 @@ impl View for Launcher {
         self.receive_items();
         if self.loaded
             && std::mem::take(&mut self.launch_when_loaded)
-            && let Some(&index) = self.results.first()
+            && let Some(choice) = self.choice(0)
         {
-            self.chosen = Some(index);
+            self.chosen = Some(choice);
             return Flow::Launch;
         }
         if let Some(source) = self.icon_source.clone()
@@ -309,6 +399,33 @@ impl View for Launcher {
         }
         self.receive_icons(ui.ctx());
         let page = ((ui.available_height() / style.row_height) as isize - 2).max(1);
+        let ctx = ui.ctx().clone();
+        let (at_start, at_end) = self.cursor_at_edges(&ctx);
+        let in_actions = self.actions_of.is_some();
+        let query_empty = self.query.is_empty();
+        let (back, into) = ui.input_mut(|input| {
+            // Shift+Tab first: a plain Tab pattern matches it too. Both are taken even
+            // when they do nothing, so the field keeps the focus.
+            let shift_tab = input.consume_key(Modifiers::SHIFT, Key::Tab);
+            let tab = input.consume_key(Modifiers::NONE, Key::Tab);
+            if in_actions {
+                let back = shift_tab
+                    || input.consume_key(Modifiers::NONE, Key::Escape)
+                    || (at_start && input.consume_key(Modifiers::NONE, Key::ArrowLeft))
+                    || (query_empty && input.consume_key(Modifiers::NONE, Key::Backspace));
+                (back, false)
+            } else {
+                let right = at_end
+                    && !input.modifiers.shift
+                    && input.consume_key(Modifiers::NONE, Key::ArrowRight);
+                (false, tab || right)
+            }
+        });
+        if back {
+            self.close_actions(&ctx);
+        } else if into {
+            self.open_actions(&ctx, self.selected);
+        }
         let (escape, enter, up, down, page_up, page_down) = ui.input_mut(|input| {
             (
                 input.consume_key(Modifiers::NONE, Key::Escape),
@@ -326,8 +443,8 @@ impl View for Launcher {
         }
         if enter && !self.loaded {
             self.launch_when_loaded = true;
-        } else if enter && let Some(&index) = self.results.get(self.selected) {
-            self.chosen = Some(index);
+        } else if enter && let Some(choice) = self.choice(self.selected) {
+            self.chosen = Some(choice);
             return Flow::Launch;
         }
         match (up, down, page_up, page_down) {
@@ -338,7 +455,10 @@ impl View for Launcher {
             _ => {}
         }
 
+        // Rows clicked this frame: to launch, or to list the actions of.
         let mut clicked = None;
+        let mut actions_clicked = None;
+        let mut back_clicked = false;
         egui::Frame::new()
             .fill(style.background)
             .stroke(Stroke::new(1.0, style.border))
@@ -346,41 +466,74 @@ impl View for Launcher {
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
+                let hint = if self.actions_of.is_some() {
+                    "Search actions"
+                } else {
+                    "Search applications"
+                };
                 let field = ui.add(
                     TextEdit::singleline(&mut self.query)
+                        .id(field_id())
+                        // Tab lists actions; it must not move the focus off the field
+                        // (egui does that before the view sees the key).
+                        .lock_focus(true)
                         // The hint is laid out on its own and ignores `font`, so it
                         // gets the same font explicitly.
-                        .hint_text(
-                            RichText::new("Search applications")
-                                .font(FontId::monospace(style.query_size)),
-                        )
+                        .hint_text(RichText::new(hint).font(FontId::monospace(style.query_size)))
                         .font(FontId::monospace(style.query_size))
                         .desired_width(f32::INFINITY)
                         .margin(vec2(8.0, 8.0)),
                 );
-                field.request_focus();
+                // Only when lost: asking again resets the focus lock and would break
+                // off an input method's composition.
+                if !field.has_focus() {
+                    field.request_focus();
+                }
                 if field.changed() {
                     self.refilter();
                 }
                 ui.add_space(8.0);
+                if let Some(list) = &self.actions_of {
+                    let back = ui.add(
+                        egui::Label::new(
+                            RichText::new(format!("‹ {}", self.items[list.item].title))
+                                .font(FontId::monospace(style.title_size))
+                                .color(style.dim_text),
+                        )
+                        .sense(Sense::click()),
+                    );
+                    back_clicked = back.clicked();
+                    ui.add_space(4.0);
+                }
                 if self.results.is_empty() {
+                    let message = match (self.loaded, self.actions_of.is_some()) {
+                        (false, _) => "Loading applications…",
+                        (true, false) => "No matching applications",
+                        (true, true) => "No matching actions",
+                    };
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(if self.loaded {
-                                "No matching applications"
-                            } else {
-                                "Loading applications…"
-                            })
-                            .font(FontId::monospace(style.title_size))
-                            .color(style.dim_text),
+                            RichText::new(message)
+                                .font(FontId::monospace(style.title_size))
+                                .color(style.dim_text),
                         )
                     });
                     return;
                 }
                 let scrolled = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
                     for (row, &index) in self.results.iter().enumerate() {
-                        let item = &self.items[index];
+                        let (title, detail, icon) = match &self.actions_of {
+                            Some(list) => (
+                                &self.items[list.item].actions[index],
+                                None,
+                                &self.icons[list.item],
+                            ),
+                            None => {
+                                let item = &self.items[index];
+                                (&item.title, item.detail.as_ref(), &self.icons[index])
+                            }
+                        };
                         let (rect, response) = ui.allocate_exact_size(
                             vec2(ui.available_width(), style.row_height),
                             Sense::click(),
@@ -402,13 +555,13 @@ impl View for Launcher {
                             ),
                             vec2(style.icon_size, style.icon_size),
                         );
-                        if let Some(icon) = &self.icons[index] {
+                        if let Some(icon) = icon {
                             let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
                             ui.painter().image(icon.id(), icon_rect, uv, Color32::WHITE);
                         }
                         let left = icon_rect.right() + ROW_PADDING;
                         let title_font = FontId::monospace(style.title_size);
-                        match &item.detail {
+                        match detail {
                             Some(detail) => {
                                 // Both lines together are centred in the row.
                                 let top = rect.center().y
@@ -416,7 +569,7 @@ impl View for Launcher {
                                 ui.painter().text(
                                     pos2(left, top + style.title_size / 2.0),
                                     Align2::LEFT_CENTER,
-                                    &item.title,
+                                    title,
                                     title_font,
                                     style.text,
                                 );
@@ -435,29 +588,59 @@ impl View for Launcher {
                                 ui.painter().text(
                                     pos2(left, rect.center().y),
                                     Align2::LEFT_CENTER,
-                                    &item.title,
+                                    title,
                                     title_font,
                                     style.text,
                                 );
                             }
                         }
+                        // A chevron marks apps with actions; clicking it lists them.
+                        let chevron = self.has_actions(row).then(|| {
+                            let area = Rect::from_min_max(
+                                pos2(rect.right() - style.row_height, rect.top()),
+                                rect.max,
+                            );
+                            draw_chevron(ui.painter(), area.center(), style.dim_text);
+                            area
+                        });
                         if row == self.selected && self.scroll_to_selected {
                             response.scroll_to_me(None);
                         }
-                        if response.clicked() {
-                            clicked = Some(index);
+                        let on_chevron = |pos: Option<egui::Pos2>| {
+                            chevron.zip(pos).is_some_and(|(area, pos)| area.contains(pos))
+                        };
+                        if response.secondary_clicked()
+                            || (response.clicked() && on_chevron(response.interact_pointer_pos()))
+                        {
+                            actions_clicked = Some(row);
+                        } else if response.clicked() {
+                            clicked = Some(row);
                         }
                     }
                 });
                 self.scroll_offset = scrolled.state.clamped_offset().y;
                 self.scroll_to_selected = false;
             });
-        if let Some(index) = clicked {
-            self.chosen = Some(index);
+        if back_clicked {
+            self.close_actions(&ctx);
+        } else if let Some(row) = actions_clicked {
+            self.selected = row;
+            self.open_actions(&ctx, row);
+        } else if let Some(choice) = clicked.and_then(|row| self.choice(row)) {
+            self.chosen = Some(choice);
             return Flow::Launch;
         }
         Flow::Continue
     }
+}
+
+/// A small "›" centred on `center`.
+fn draw_chevron(painter: &egui::Painter, center: egui::Pos2, color: Color32) {
+    let stroke = Stroke::new(1.5, color);
+    let (half_w, half_h) = (3.0, 6.0);
+    let tip = pos2(center.x + half_w, center.y);
+    painter.line_segment([pos2(center.x - half_w, center.y - half_h), tip], stroke);
+    painter.line_segment([pos2(center.x - half_w, center.y + half_h), tip], stroke);
 }
 
 #[cfg(test)]
@@ -483,7 +666,101 @@ mod tests {
     }
 
     fn app(title: &str) -> Item {
-        Item { title: title.into(), detail: None, haystack: Haystack::new(title, []), weight: 0.0 }
+        Item {
+            title: title.into(),
+            detail: None,
+            haystack: Haystack::new(title, []),
+            weight: 0.0,
+            actions: Vec::new(),
+        }
+    }
+
+    fn with_actions(title: &str, actions: &[&str]) -> Item {
+        Item { actions: actions.iter().map(|action| action.to_string()).collect(), ..app(title) }
+    }
+
+    fn text(text: &str) -> egui::Event {
+        egui::Event::Text(text.into())
+    }
+
+    /// Runs one frame per event, after a first one that focuses the field.
+    fn press(launcher: &mut Launcher, events: Vec<egui::Event>) -> (egui::Context, Flow) {
+        let ctx = egui::Context::default();
+        launcher.setup(&ctx);
+        let mut flow = run_frame(&ctx, launcher, 0.0, Vec::new());
+        for (frame, event) in events.into_iter().enumerate() {
+            flow = run_frame(&ctx, launcher, 0.1 * (frame + 1) as f64, vec![event]);
+            if flow != Flow::Continue {
+                break;
+            }
+        }
+        (ctx, flow)
+    }
+
+    fn browser() -> Launcher {
+        Launcher::new(vec![
+            app("Files"),
+            with_actions("Firefox", &["New Window", "New Private Window"]),
+        ])
+    }
+
+    #[test]
+    fn tab_lists_the_actions_of_the_selected_app_and_the_query_filters_them() {
+        let mut launcher = browser();
+        let (_, flow) =
+            press(&mut launcher, vec![text("fire"), key(Key::Tab), text("priv"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: Some(1) }));
+    }
+
+    #[test]
+    fn right_arrow_at_the_end_of_the_query_lists_the_actions() {
+        let mut launcher = browser();
+        let (_, flow) =
+            press(&mut launcher, vec![text("fire"), key(Key::ArrowRight), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: Some(0) }));
+    }
+
+    #[test]
+    fn right_arrow_inside_the_query_moves_the_cursor() {
+        let mut launcher = browser();
+        let (_, flow) = press(
+            &mut launcher,
+            vec![text("fire"), key(Key::ArrowLeft), key(Key::ArrowRight), text("x")],
+        );
+        assert_eq!(flow, Flow::Continue);
+        assert!(launcher.actions_of.is_none());
+        assert_eq!(launcher.query, "firex");
+    }
+
+    #[test]
+    fn escape_goes_back_from_the_actions_to_the_apps_and_their_query() {
+        let mut launcher = browser();
+        let (_, flow) = press(
+            &mut launcher,
+            vec![text("fire"), key(Key::Tab), text("new"), key(Key::Escape), key(Key::Enter)],
+        );
+        assert_eq!(flow, Flow::Launch);
+        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+    }
+
+    #[test]
+    fn backspace_in_an_empty_query_goes_back_from_the_actions() {
+        let mut launcher = browser();
+        let (_, flow) =
+            press(&mut launcher, vec![text("fire"), key(Key::Tab), key(Key::Backspace), text("x")]);
+        assert_eq!(flow, Flow::Continue);
+        assert!(launcher.actions_of.is_none());
+        assert_eq!(launcher.query, "firex", "back with the cursor at the end of the query");
+    }
+
+    #[test]
+    fn tab_on_an_app_without_actions_does_nothing() {
+        let mut launcher = browser();
+        let (_, flow) = press(&mut launcher, vec![text("files"), key(Key::Tab), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        assert_eq!(launcher.chosen(), Some(Choice { item: 0, action: None }));
     }
 
     fn key(key: Key) -> egui::Event {
@@ -520,7 +797,7 @@ mod tests {
             std::thread::yield_now();
             time += 0.01;
         }
-        assert_eq!(launcher.chosen(), Some(1));
+        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
     }
 
     #[test]
@@ -531,6 +808,7 @@ mod tests {
                 detail: None,
                 haystack: Haystack::new("app", []),
                 weight: 0.0,
+                actions: Vec::new(),
             })
             .collect();
         let mut launcher = Launcher::new(items);

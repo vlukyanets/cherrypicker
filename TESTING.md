@@ -30,17 +30,21 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 4. Up/Down and Page Up/Page Down move the selection and keep it in view; the mouse
    wheel scrolls.
 5. Enter starts the selected app and the launcher closes; so does a click on a row.
-6. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
+6. Firefox has a › at the right of its row. Tab (or Right, a right click, a click on
+   the ›) lists its actions under "‹ Firefox"; typing `priv` leaves "New Private
+   Window", and Enter opens a private window. Escape goes back to the apps with the
+   query as it was; a second Escape closes the launcher.
+7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.
-7. Escape closes the launcher without starting anything. With the launcher open, click
+8. Escape closes the launcher without starting anything. With the launcher open, click
    another window: it gets the keyboard (copy a word there with Ctrl+C); click the
    launcher again and Ctrl+V pastes that word.
-8. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
+9. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
    the next time it is near the top of the list.
-9. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
+10. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
    `fire` and Enter right after starting: the window opens at once, perhaps with
    "Loading applications…", and Firefox starts once the list is read.
-10. While the window is open and idle, even with the mouse over it, the process uses no
+11. While the window is open and idle, even with the mouse over it, the process uses no
    CPU:
    `awk '{print $14+$15}' /proc/$(pgrep -n cherrypicker)/stat` stays the same.

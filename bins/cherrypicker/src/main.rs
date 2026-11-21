@@ -95,15 +95,16 @@ fn main() -> ExitCode {
     };
     let Index { entries, history } = LazyLock::force(&index);
     let mut history = history.clone();
-    let Some(entry) = entries.get(chosen) else {
+    let Some(entry) = entries.get(chosen.item) else {
         return ExitCode::SUCCESS;
     };
+    let action = chosen.action.and_then(|action| entry.actions.get(action));
     let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();
     let terminal = config.launch.terminal.as_deref();
     let app_id = entry.id.strip_suffix(".desktop").unwrap_or(&entry.id);
     let scope = Scope { app_id, description: &entry.name };
     let launched =
-        cherrypicker_launch::command(entry, None, terminal, is_installed).and_then(|argv| {
+        cherrypicker_launch::command(entry, action, terminal, is_installed).and_then(|argv| {
             cherrypicker_launch::spawn(
                 &argv,
                 entry.working_dir.as_deref(),
@@ -163,6 +164,7 @@ fn item(entry: &DesktopEntry, weight: f64) -> Item {
         detail: entry.generic_name.clone().or_else(|| entry.comment.clone()),
         haystack,
         weight,
+        actions: entry.actions.iter().map(|action| action.name.clone()).collect(),
     }
 }
 

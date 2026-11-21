@@ -104,7 +104,12 @@ always opens.
 | Page Up, Page Down | move by a page |
 | Ctrl+V, Shift+Insert | paste from the clipboard (line breaks become spaces) |
 | Enter, click | start the selected app |
+| Tab, Right at the end of the query, right click, click on › | list the app's actions |
+| Escape, Shift+Tab, Left at the start of the query, Backspace in an empty query | back from the actions to the apps |
 | Escape | close |
+
+Apps marked with › have actions ("New Private Window" in Firefox, "New Window" in a
+terminal); the query then searches the actions, and Enter starts the selected one.
 
 Shortcuts work by key position, so they work the same in any layout.
 
