@@ -38,6 +38,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    launcher again and Ctrl+V pastes that word.
 8. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
    the next time it is near the top of the list.
-9. While the window is open and idle, even with the mouse over it, the process uses no
+9. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
+   `fire` and Enter right after starting: the window opens at once, perhaps with
+   "Loading applications…", and Firefox starts once the list is read.
+10. While the window is open and idle, even with the mouse over it, the process uses no
    CPU:
    `awk '{print $14+$15}' /proc/$(pgrep -n cherrypicker)/stat` stays the same.

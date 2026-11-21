@@ -2,6 +2,7 @@
 
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::{Arc, LazyLock};
 
 use cherrypicker_desktop::entry::DesktopEntry;
 use cherrypicker_desktop::exec::{self, ExecContext};
@@ -12,11 +13,21 @@ use cherrypicker_index::{
 };
 use cherrypicker_launch::Scope;
 use cherrypicker_match::Haystack;
+use cherrypicker_match::frecency::History;
 use cherrypicker_ui::launcher::{Item, Launcher};
 
 use crate::config::Config;
 
 mod config;
+
+/// What is read from disk before the list can be shown.
+struct Index {
+    entries: Vec<DesktopEntry>,
+    history: History,
+}
+
+/// Read once, by whoever needs it first: the list, the icons, or the launch.
+type SharedIndex = Arc<LazyLock<Index, Box<dyn FnOnce() -> Index + Send>>>;
 
 fn main() -> ExitCode {
     let env = Environment::from_process();
@@ -31,25 +42,45 @@ fn main() -> ExitCode {
         }
         None => Config::default(),
     };
-    let entries = load(&env.data_dirs(), &env.locales(), &env.desktops(), env.path.as_deref());
-    let icon_names: Vec<Option<String>> = entries.iter().map(|entry| entry.icon.clone()).collect();
-    let icon_env = env.clone();
     let history_path = env.history_path();
-    let mut history = history_path.as_deref().map(load_history).unwrap_or_default();
-    let now = unix_now();
-    let items = entries.iter().map(|entry| item(entry, history.weight(&entry.id, now))).collect();
+    let index_env = env.clone();
+    let index_history_path = history_path.clone();
+    let index: SharedIndex = Arc::new(LazyLock::new(Box::new(move || {
+        let env = index_env;
+        Index {
+            entries: load(&env.data_dirs(), &env.locales(), &env.desktops(), env.path.as_deref()),
+            history: index_history_path.as_deref().map(load_history).unwrap_or_default(),
+        }
+    })));
+    // Read while the window is being set up: usually done by the first frame.
+    let early_index = Arc::clone(&index);
+    let _ = std::thread::Builder::new().name("index".into()).spawn(move || {
+        LazyLock::force(&early_index);
+    });
+    let items_index = Arc::clone(&index);
+    let icons_index = Arc::clone(&index);
+    let icon_env = env.clone();
     let configured_theme = config.icons.theme.clone();
-    let mut launcher = Launcher::new(items)
-        .with_style(config.style())
-        .with_fallback_font(config.fallback_font())
-        .with_icons(move |size, scale| {
-            let theme = configured_theme.clone().unwrap_or_else(|| {
-                icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme)
-            });
-            let lookup = IconLookup::new(icon_dirs(icon_env.home(), &icon_env.data_dirs()), &theme);
-            let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
-            icon_names.iter().map(find).collect()
-        });
+    // The window shows while the apps are read on another thread.
+    let mut launcher = Launcher::loading(move || {
+        let index = LazyLock::force(&items_index);
+        let now = unix_now();
+        index
+            .entries
+            .iter()
+            .map(|entry| item(entry, index.history.weight(&entry.id, now)))
+            .collect()
+    })
+    .with_style(config.style())
+    .with_fallback_font(config.fallback_font())
+    .with_icons(move |size, scale| {
+        let theme = configured_theme
+            .clone()
+            .unwrap_or_else(|| icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme));
+        let lookup = IconLookup::new(icon_dirs(icon_env.home(), &icon_env.data_dirs()), &theme);
+        let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
+        LazyLock::force(&icons_index).entries.iter().map(|entry| find(&entry.icon)).collect()
+    });
     let (width, height) = config.window_size();
     let exit = match cherrypicker_ui::run(&mut launcher, width, height) {
         Ok(exit) => exit,
@@ -58,7 +89,13 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let Some(entry) = launcher.chosen().and_then(|index| entries.get(index)) else {
+    // Something was chosen only from a list that was read, so this does not wait.
+    let Some(chosen) = launcher.chosen() else {
+        return ExitCode::SUCCESS;
+    };
+    let Index { entries, history } = LazyLock::force(&index);
+    let mut history = history.clone();
+    let Some(entry) = entries.get(chosen) else {
         return ExitCode::SUCCESS;
     };
     let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();

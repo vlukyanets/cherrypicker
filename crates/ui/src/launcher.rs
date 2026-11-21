@@ -19,6 +19,14 @@ use crate::shell::{Flow, View};
 /// Called again when the scale changes.
 pub type IconSource = Arc<dyn Fn(u32, u32) -> Vec<Option<PathBuf>> + Send + Sync>;
 
+/// Reads the items; runs on a background thread while the window is already shown.
+type Loader = Box<dyn FnOnce() -> Vec<Item> + Send>;
+
+/// How long the first frame waits for the items. When they come this soon (from a warm
+/// disk cache they usually do), the list is in the first frame instead of a "loading"
+/// frame followed by the list one refresh later.
+const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
+
 /// One launchable item as the view shows it.
 #[derive(Debug, Clone)]
 pub struct Item {
@@ -30,6 +38,13 @@ pub struct Item {
 }
 
 pub struct Launcher {
+    /// Started in `setup`, when there is a context to wake when the items are read.
+    loader: Option<Loader>,
+    item_receiver: Option<Receiver<Vec<Item>>>,
+    /// The items are there (perhaps none); until then the list says it is loading.
+    loaded: bool,
+    /// Enter was pressed before the items were read: launch the best match once they are.
+    launch_when_loaded: bool,
     items: Vec<Item>,
     /// The items' haystacks and weights, kept apart so ranking needs no copies.
     haystacks: Vec<Haystack>,
@@ -99,16 +114,29 @@ impl Default for Style {
 
 impl Launcher {
     pub fn new(items: Vec<Item>) -> Launcher {
-        let icons = vec![None; items.len()];
-        let haystacks: Vec<Haystack> = items.iter().map(|item| item.haystack.clone()).collect();
-        let weights: Vec<f64> = items.iter().map(|item| item.weight).collect();
-        let results = rank("", &haystacks, &weights);
+        let mut launcher = Launcher::empty();
+        launcher.set_items(items);
+        launcher
+    }
+
+    /// A launcher whose items `load` reads on a background thread. The window shows at
+    /// once; what is typed meanwhile filters the items when they arrive, and Enter
+    /// pressed meanwhile launches the best match then.
+    pub fn loading(load: impl FnOnce() -> Vec<Item> + Send + 'static) -> Launcher {
+        Launcher { loader: Some(Box::new(load)), ..Launcher::empty() }
+    }
+
+    fn empty() -> Launcher {
         Launcher {
-            items,
-            haystacks,
-            weights,
+            loader: None,
+            item_receiver: None,
+            loaded: false,
+            launch_when_loaded: false,
+            items: Vec::new(),
+            haystacks: Vec::new(),
+            weights: Vec::new(),
             query: String::new(),
-            results,
+            results: Vec::new(),
             selected: 0,
             scroll_to_selected: false,
             scroll_offset: 0.0,
@@ -116,9 +144,47 @@ impl Launcher {
             icon_source: None,
             icon_scale: None,
             icon_receiver: None,
-            icons,
+            icons: Vec::new(),
             style: Style::default(),
             fallback_font: None,
+        }
+    }
+
+    fn set_items(&mut self, items: Vec<Item>) {
+        self.icons = vec![None; items.len()];
+        self.haystacks = items.iter().map(|item| item.haystack.clone()).collect();
+        self.weights = items.iter().map(|item| item.weight).collect();
+        self.items = items;
+        self.loaded = true;
+        self.refilter();
+    }
+
+    fn start_loading_items(&mut self, ctx: &egui::Context, load: Loader) {
+        let (sender, receiver) = channel();
+        // The loader is handed over only once the thread runs, so it is still here to
+        // be run in place if there is no thread.
+        let (job_sender, job) = channel::<Loader>();
+        let ctx = ctx.clone();
+        let spawned = std::thread::Builder::new().name("apps".into()).spawn(move || {
+            if let Ok(load) = job.recv() {
+                let _ = sender.send(load());
+                ctx.request_repaint();
+            }
+        });
+        match spawned {
+            Ok(_) => {
+                let _ = job_sender.send(load);
+                self.item_receiver = Some(receiver);
+            }
+            Err(_) => self.set_items(load()),
+        }
+    }
+
+    fn receive_items(&mut self) {
+        let Some(receiver) = &self.item_receiver else { return };
+        if let Ok(items) = receiver.try_recv() {
+            self.item_receiver = None;
+            self.set_items(items);
         }
     }
 
@@ -214,11 +280,29 @@ impl View for Launcher {
             options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
         });
         ctx.add_font_provider(Arc::new(FallbackFonts::new(self.fallback_font.clone())));
+        if let Some(load) = self.loader.take() {
+            self.start_loading_items(ctx, load);
+            if let Some(receiver) = &self.item_receiver
+                && let Ok(items) = receiver.recv_timeout(FIRST_FRAME_WAIT)
+            {
+                self.item_receiver = None;
+                self.set_items(items);
+            }
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
         let style = self.style;
+        self.receive_items();
+        if self.loaded
+            && std::mem::take(&mut self.launch_when_loaded)
+            && let Some(&index) = self.results.first()
+        {
+            self.chosen = Some(index);
+            return Flow::Launch;
+        }
         if let Some(source) = self.icon_source.clone()
+            && self.loaded
             && self.icon_scale != Some(ui.ctx().pixels_per_point())
         {
             self.start_loading_icons(ui.ctx(), source);
@@ -240,7 +324,9 @@ impl View for Launcher {
         if escape {
             return Flow::Exit;
         }
-        if enter && let Some(&index) = self.results.get(self.selected) {
+        if enter && !self.loaded {
+            self.launch_when_loaded = true;
+        } else if enter && let Some(&index) = self.results.get(self.selected) {
             self.chosen = Some(index);
             return Flow::Launch;
         }
@@ -281,9 +367,13 @@ impl View for Launcher {
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("No matching applications")
-                                .font(FontId::monospace(style.title_size))
-                                .color(style.dim_text),
+                            RichText::new(if self.loaded {
+                                "No matching applications"
+                            } else {
+                                "Loading applications…"
+                            })
+                            .font(FontId::monospace(style.title_size))
+                            .color(style.dim_text),
                         )
                     });
                     return;
@@ -379,17 +469,58 @@ mod tests {
         launcher: &mut Launcher,
         time: f64,
         events: Vec<egui::Event>,
-    ) {
+    ) -> Flow {
         let input = egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(640.0, 440.0))),
             time: Some(time),
             events,
             ..Default::default()
         };
-        let mut output = ctx.run_ui(input, |ui| {
-            launcher.ui(ui);
-        });
+        let mut flow = Flow::Continue;
+        let mut output = ctx.run_ui(input, |ui| flow = launcher.ui(ui));
         output.textures_delta.clear();
+        flow
+    }
+
+    fn app(title: &str) -> Item {
+        Item { title: title.into(), detail: None, haystack: Haystack::new(title, []), weight: 0.0 }
+    }
+
+    fn key(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// The window shows before the apps are read; what is typed meanwhile counts.
+    #[test]
+    fn keys_typed_before_the_apps_are_loaded_are_applied() {
+        let (release, released) = channel::<()>();
+        let mut launcher = Launcher::loading(move || {
+            let _ = released.recv();
+            vec![app("Files"), app("Firefox")]
+        });
+        let ctx = egui::Context::default();
+        launcher.setup(&ctx);
+        // The field takes focus in the first frame.
+        run_frame(&ctx, &mut launcher, 0.0, Vec::new());
+        run_frame(&ctx, &mut launcher, 0.1, vec![egui::Event::Text("fire".into())]);
+        assert_eq!(run_frame(&ctx, &mut launcher, 0.2, vec![key(Key::Enter)]), Flow::Continue);
+        assert_eq!(launcher.chosen(), None);
+
+        release.send(()).expect("the loader waits");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut time = 0.3;
+        while run_frame(&ctx, &mut launcher, time, Vec::new()) == Flow::Continue {
+            assert!(std::time::Instant::now() < deadline, "the apps never arrived");
+            std::thread::yield_now();
+            time += 0.01;
+        }
+        assert_eq!(launcher.chosen(), Some(1));
     }
 
     #[test]

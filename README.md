@@ -112,6 +112,10 @@ The launcher does not take the keyboard from other windows: click another window
 type or copy there, then click the launcher to go on (to paste what you copied, say).
 It stays open until you start an app or press Escape.
 
+The window does not wait for the app list: the list is read while the window opens.
+When the disk is slow (the first start after boot) the list shows up a moment later,
+and what you typed meanwhile, Enter included, applies to it.
+
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or
