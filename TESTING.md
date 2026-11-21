@@ -37,14 +37,16 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.
-8. Escape closes the launcher without starting anything. With the launcher open, click
+8. Running cherrypicker again while it is open closes it, and the second one exits
+   too; a third run opens it again. After `pkill -9 cherrypicker` it still opens.
+9. Escape closes the launcher without starting anything. With the launcher open, click
    another window: it gets the keyboard (copy a word there with Ctrl+C); click the
    launcher again and Ctrl+V pastes that word.
-9. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
+10. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
    the next time it is near the top of the list.
-10. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
+11. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
    `fire` and Enter right after starting: the window opens at once, perhaps with
    "Loading applications…", and Firefox starts once the list is read.
-11. While the window is open and idle, even with the mouse over it, the process uses no
+12. While the window is open and idle, even with the mouse over it, the process uses no
    CPU:
    `awk '{print $14+$15}' /proc/$(pgrep -n cherrypicker)/stat` stays the same.

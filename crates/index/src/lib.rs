@@ -19,6 +19,7 @@ pub struct Environment {
     pub xdg_data_dirs: Option<String>,
     pub xdg_config_home: Option<String>,
     pub xdg_state_home: Option<String>,
+    pub xdg_runtime_dir: Option<String>,
     pub xdg_current_desktop: Option<String>,
     pub path: Option<String>,
     pub language: Option<String>,
@@ -36,6 +37,7 @@ impl Environment {
             xdg_data_dirs: var("XDG_DATA_DIRS"),
             xdg_config_home: var("XDG_CONFIG_HOME"),
             xdg_state_home: var("XDG_STATE_HOME"),
+            xdg_runtime_dir: var("XDG_RUNTIME_DIR"),
             xdg_current_desktop: var("XDG_CURRENT_DESKTOP"),
             path: var("PATH"),
             language: var("LANGUAGE"),
@@ -83,6 +85,12 @@ impl Environment {
             None => self.home()?.join(".local/state"),
         };
         Some(state.join("cherrypicker/history"))
+    }
+
+    /// `XDG_RUNTIME_DIR`: private to the user, emptied at logout. It has no fallback; a
+    /// relative path is invalid and ignored, as the base directory spec says.
+    pub fn runtime_dir(&self) -> Option<PathBuf> {
+        self.xdg_runtime_dir.as_deref().map(PathBuf::from).filter(|dir| dir.is_absolute())
     }
 
     /// `XDG_CONFIG_HOME`, or `~/.config` when it is unset or empty.
@@ -186,6 +194,16 @@ mod tests {
 
     fn app(name: &str, extra: &str) -> String {
         format!("[Desktop Entry]\nType=Application\nName={name}\nExec=true\n{extra}")
+    }
+
+    #[test]
+    fn the_runtime_dir_must_be_absolute() {
+        let env =
+            |dir: &str| Environment { xdg_runtime_dir: Some(dir.into()), ..Default::default() };
+        assert_eq!(env("/run/user/1000").runtime_dir(), Some(PathBuf::from("/run/user/1000")));
+        assert_eq!(env("run/user").runtime_dir(), None);
+        assert_eq!(env("").runtime_dir(), None);
+        assert_eq!(Environment::default().runtime_dir(), None);
     }
 
     #[test]

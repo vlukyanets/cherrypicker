@@ -2,7 +2,7 @@
 //! pointer input. Our own client code on the raw protocol bindings, no toolkit.
 
 use std::fmt;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -113,10 +113,16 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
-/// Shows `view` in a centred overlay of `width` × `height` logical pixels with exclusive
-/// keyboard focus, until the view returns [`Flow::Exit`] or [`Flow::Launch`], or the
-/// compositor closes it.
-pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellError> {
+/// Shows `view` in a centred overlay of `width` × `height` logical pixels with the
+/// keyboard, until the view returns [`Flow::Exit`] or [`Flow::Launch`], the compositor
+/// closes it, or `close_when_readable` becomes readable (another launcher asks this one
+/// to close, say).
+pub fn run(
+    view: &mut dyn View,
+    width: u32,
+    height: u32,
+    close_when_readable: Option<BorrowedFd<'_>>,
+) -> Result<Exit, ShellError> {
     let conn = Connection::connect_to_env()
         .map_err(|e| ShellError::new("connect to the Wayland compositor", e))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)
@@ -312,7 +318,11 @@ pub fn run(view: &mut dyn View, width: u32, height: u32) -> Result<Exit, ShellEr
         let wake = [repaint_at, state.repeat_at()].into_iter().flatten().min();
         if let Some(guard) = queue.prepare_read() {
             let timeout = wake.map(|wake| wake.saturating_duration_since(Instant::now()));
-            let (readable, woken) = wait(guard.connection_fd(), waker.as_fd(), timeout);
+            let ready = wait(guard.connection_fd(), waker.as_fd(), close_when_readable, timeout);
+            if ready.close {
+                break;
+            }
+            let (readable, woken) = (ready.wayland, ready.waker);
             if readable {
                 // A spurious wakeup reads nothing; that is not an error.
                 let _ = guard.read();
@@ -393,23 +403,40 @@ fn wheel_delta(value120: i32, pixels: f64) -> Option<(egui::MouseWheelUnit, f32)
     }
 }
 
-/// Waits until the Wayland fd or the waker is readable, or the timeout passes (`None`
-/// waits forever). Returns which of the two became readable.
-fn wait(wayland: impl AsFd, waker: impl AsFd, timeout: Option<Duration>) -> (bool, bool) {
+/// Which of the fds `wait` watches became readable.
+#[derive(Debug, Default)]
+struct Ready {
+    wayland: bool,
+    waker: bool,
+    close: bool,
+}
+
+/// Waits until the Wayland fd, the waker or the `close` fd is readable, or the timeout
+/// passes (`None` waits forever).
+fn wait(
+    wayland: impl AsFd,
+    waker: impl AsFd,
+    close: Option<BorrowedFd<'_>>,
+    timeout: Option<Duration>,
+) -> Ready {
     let timeout = timeout.map(|timeout| rustix::event::Timespec {
         tv_sec: timeout.as_secs() as i64,
         tv_nsec: i64::from(timeout.subsec_nanos()),
     });
-    let mut fds = [
+    let mut fds = vec![
         rustix::event::PollFd::new(&wayland, rustix::event::PollFlags::IN),
         rustix::event::PollFd::new(&waker, rustix::event::PollFlags::IN),
     ];
-    if !rustix::event::poll(&mut fds, timeout.as_ref()).is_ok_and(|ready| ready > 0) {
-        return (false, false);
+    if let Some(close) = &close {
+        fds.push(rustix::event::PollFd::new(close, rustix::event::PollFlags::IN));
     }
-    let readable =
-        |fd: &rustix::event::PollFd<'_>| fd.revents().contains(rustix::event::PollFlags::IN);
-    (readable(&fds[0]), readable(&fds[1]))
+    if !rustix::event::poll(&mut fds, timeout.as_ref()).is_ok_and(|ready| ready > 0) {
+        return Ready::default();
+    }
+    let readable = |index: usize| {
+        fds.get(index).is_some_and(|fd| fd.revents().contains(rustix::event::PollFlags::IN))
+    };
+    Ready { wayland: readable(0), waker: readable(1), close: readable(2) }
 }
 
 pub(crate) struct State {

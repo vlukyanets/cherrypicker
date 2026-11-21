@@ -1,5 +1,6 @@
 //! cherrypicker: an application launcher for Wayland.
 
+use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::{Arc, LazyLock};
@@ -19,6 +20,7 @@ use cherrypicker_ui::launcher::{Item, Launcher};
 use crate::config::Config;
 
 mod config;
+mod single;
 
 /// What is read from disk before the list can be shown.
 struct Index {
@@ -31,6 +33,16 @@ type SharedIndex = Arc<LazyLock<Index, Box<dyn FnOnce() -> Index + Send>>>;
 
 fn main() -> ExitCode {
     let env = Environment::from_process();
+    // Started while open, the launcher closes: one key binding opens and closes it.
+    let instance = match env.runtime_dir().map(|dir| single::claim(&dir)) {
+        Some(Ok(single::Instance::ClosedOther)) => return ExitCode::SUCCESS,
+        Some(Ok(single::Instance::First(guard))) => Some(guard),
+        Some(Err(error)) => {
+            eprintln!("cherrypicker: could not tell whether the launcher is already open: {error}");
+            None
+        }
+        None => None,
+    };
     let config = match env.config_home() {
         Some(home) => {
             let path = config::path(&home);
@@ -82,13 +94,16 @@ fn main() -> ExitCode {
         LazyLock::force(&icons_index).entries.iter().map(|entry| find(&entry.icon)).collect()
     });
     let (width, height) = config.window_size();
-    let exit = match cherrypicker_ui::run(&mut launcher, width, height) {
+    let close_when_readable = instance.as_ref().map(|guard| guard.listener.as_fd());
+    let exit = match cherrypicker_ui::run(&mut launcher, width, height, close_when_readable) {
         Ok(exit) => exit,
         Err(error) => {
             eprintln!("cherrypicker: {error}");
             return ExitCode::FAILURE;
         }
     };
+    // The window is closed: a new launcher may open while this one starts the app.
+    drop(instance);
     // Something was chosen only from a list that was read, so this does not wait.
     let Some(chosen) = launcher.chosen() else {
         return ExitCode::SUCCESS;

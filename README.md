@@ -42,6 +42,10 @@ binds {
 }
 ```
 
+Pressing the key again closes the launcher: a new cherrypicker closes the open one
+and exits. They find each other through `cherrypicker.lock` and `cherrypicker.sock` in
+`$XDG_RUNTIME_DIR`; there is no daemon.
+
 ## Starting apps
 
 Every app starts in its own systemd scope (`app-cherrypicker-<app>-<pid>.scope` in
