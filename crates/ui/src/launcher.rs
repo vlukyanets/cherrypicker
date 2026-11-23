@@ -521,103 +521,110 @@ impl View for Launcher {
                     });
                     return;
                 }
-                let scrolled = egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| {
-                    for (row, &index) in self.results.iter().enumerate() {
-                        let (title, detail, icon) = match &self.actions_of {
-                            Some(list) => (
-                                &self.items[list.item].actions[index],
-                                None,
-                                &self.icons[list.item],
-                            ),
-                            None => {
-                                let item = &self.items[index];
-                                (&item.title, item.detail.as_ref(), &self.icons[index])
-                            }
-                        };
-                        let (rect, response) = ui.allocate_exact_size(
-                            vec2(ui.available_width(), style.row_height),
-                            Sense::click(),
-                        );
-                        let fill = if row == self.selected {
-                            Some(style.selected)
-                        } else if response.hovered() {
-                            Some(style.hovered)
-                        } else {
-                            None
-                        };
-                        if let Some(fill) = fill {
-                            ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-                        }
-                        let icon_rect = Rect::from_center_size(
-                            pos2(
-                                rect.left() + ROW_PADDING + style.icon_size / 2.0,
-                                rect.center().y,
-                            ),
-                            vec2(style.icon_size, style.icon_size),
-                        );
-                        if let Some(icon) = icon {
-                            let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
-                            ui.painter().image(icon.id(), icon_rect, uv, Color32::WHITE);
-                        }
-                        let left = icon_rect.right() + ROW_PADDING;
-                        let title_font = FontId::monospace(style.title_size);
-                        match detail {
-                            Some(detail) => {
-                                // Both lines together are centred in the row.
-                                let top = rect.center().y
-                                    - (style.title_size + LINE_GAP + style.detail_size) / 2.0;
-                                ui.painter().text(
-                                    pos2(left, top + style.title_size / 2.0),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    title_font,
-                                    style.text,
-                                );
-                                ui.painter().text(
-                                    pos2(
-                                        left,
-                                        top + style.title_size + LINE_GAP + style.detail_size / 2.0,
-                                    ),
-                                    Align2::LEFT_CENTER,
-                                    detail,
-                                    FontId::monospace(style.detail_size),
-                                    style.dim_text,
-                                );
-                            }
-                            None => {
-                                ui.painter().text(
-                                    pos2(left, rect.center().y),
-                                    Align2::LEFT_CENTER,
-                                    title,
-                                    title_font,
-                                    style.text,
-                                );
-                            }
-                        }
-                        // A chevron marks apps with actions; clicking it lists them.
-                        let chevron = self.has_actions(row).then(|| {
-                            let area = Rect::from_min_max(
-                                pos2(rect.right() - style.row_height, rect.top()),
-                                rect.max,
+                // Each list keeps its own scroll position, so the apps are where they
+                // were when the actions are left, not scrolled down to again.
+                let list = self.actions_of.as_ref().map(|list| list.item);
+                let scrolled =
+                    egui::ScrollArea::vertical().id_salt(list).auto_shrink(false).show(ui, |ui| {
+                        for (row, &index) in self.results.iter().enumerate() {
+                            let (title, detail, icon) = match &self.actions_of {
+                                Some(list) => (
+                                    &self.items[list.item].actions[index],
+                                    None,
+                                    &self.icons[list.item],
+                                ),
+                                None => {
+                                    let item = &self.items[index];
+                                    (&item.title, item.detail.as_ref(), &self.icons[index])
+                                }
+                            };
+                            let (rect, response) = ui.allocate_exact_size(
+                                vec2(ui.available_width(), style.row_height),
+                                Sense::click(),
                             );
-                            draw_chevron(ui.painter(), area.center(), style.dim_text);
-                            area
-                        });
-                        if row == self.selected && self.scroll_to_selected {
-                            response.scroll_to_me(None);
+                            let fill = if row == self.selected {
+                                Some(style.selected)
+                            } else if response.hovered() {
+                                Some(style.hovered)
+                            } else {
+                                None
+                            };
+                            if let Some(fill) = fill {
+                                ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
+                            }
+                            let icon_rect = Rect::from_center_size(
+                                pos2(
+                                    rect.left() + ROW_PADDING + style.icon_size / 2.0,
+                                    rect.center().y,
+                                ),
+                                vec2(style.icon_size, style.icon_size),
+                            );
+                            if let Some(icon) = icon {
+                                let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+                                ui.painter().image(icon.id(), icon_rect, uv, Color32::WHITE);
+                            }
+                            let left = icon_rect.right() + ROW_PADDING;
+                            let title_font = FontId::monospace(style.title_size);
+                            match detail {
+                                Some(detail) => {
+                                    // Both lines together are centred in the row.
+                                    let top = rect.center().y
+                                        - (style.title_size + LINE_GAP + style.detail_size) / 2.0;
+                                    ui.painter().text(
+                                        pos2(left, top + style.title_size / 2.0),
+                                        Align2::LEFT_CENTER,
+                                        title,
+                                        title_font,
+                                        style.text,
+                                    );
+                                    ui.painter().text(
+                                        pos2(
+                                            left,
+                                            top + style.title_size
+                                                + LINE_GAP
+                                                + style.detail_size / 2.0,
+                                        ),
+                                        Align2::LEFT_CENTER,
+                                        detail,
+                                        FontId::monospace(style.detail_size),
+                                        style.dim_text,
+                                    );
+                                }
+                                None => {
+                                    ui.painter().text(
+                                        pos2(left, rect.center().y),
+                                        Align2::LEFT_CENTER,
+                                        title,
+                                        title_font,
+                                        style.text,
+                                    );
+                                }
+                            }
+                            // A chevron marks apps with actions; clicking it lists them.
+                            let chevron = self.has_actions(row).then(|| {
+                                let area = Rect::from_min_max(
+                                    pos2(rect.right() - style.row_height, rect.top()),
+                                    rect.max,
+                                );
+                                draw_chevron(ui.painter(), area.center(), style.dim_text);
+                                area
+                            });
+                            if row == self.selected && self.scroll_to_selected {
+                                response.scroll_to_me(None);
+                            }
+                            let on_chevron = |pos: Option<egui::Pos2>| {
+                                chevron.zip(pos).is_some_and(|(area, pos)| area.contains(pos))
+                            };
+                            if response.secondary_clicked()
+                                || (response.clicked()
+                                    && on_chevron(response.interact_pointer_pos()))
+                            {
+                                actions_clicked = Some(row);
+                            } else if response.clicked() {
+                                clicked = Some(row);
+                            }
                         }
-                        let on_chevron = |pos: Option<egui::Pos2>| {
-                            chevron.zip(pos).is_some_and(|(area, pos)| area.contains(pos))
-                        };
-                        if response.secondary_clicked()
-                            || (response.clicked() && on_chevron(response.interact_pointer_pos()))
-                        {
-                            actions_clicked = Some(row);
-                        } else if response.clicked() {
-                            clicked = Some(row);
-                        }
-                    }
-                });
+                    });
                 self.scroll_offset = scrolled.state.clamped_offset().y;
                 self.scroll_to_selected = false;
             });
@@ -798,6 +805,43 @@ mod tests {
             time += 0.01;
         }
         assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+    }
+
+    /// Coming back from the actions, the list was scrolled from the top down to the
+    /// selected app again, in sight, instead of being where it was.
+    #[test]
+    fn the_app_list_is_where_it_was_after_the_actions() {
+        let mut items: Vec<Item> = (0..50).map(|i| app(&format!("App {i}"))).collect();
+        items[40].actions = vec!["New Window".into()];
+        let mut launcher = Launcher::new(items);
+        let ctx = egui::Context::default();
+        launcher.setup(&ctx);
+        let mut time = 0.0;
+        let mut frames = |launcher: &mut Launcher, events: Vec<egui::Event>, count: usize| {
+            run_frame(&ctx, launcher, time, events);
+            for _ in 1..count {
+                time += 0.016;
+                run_frame(&ctx, launcher, time, Vec::new());
+            }
+            time += 0.016;
+        };
+        frames(&mut launcher, Vec::new(), 1);
+        launcher.selected = 40;
+        launcher.scroll_to_selected = true;
+        frames(&mut launcher, Vec::new(), 60);
+        let scrolled = launcher.scroll_offset;
+        assert!(scrolled > 1000.0, "row 40 is far down: {scrolled}");
+
+        frames(&mut launcher, vec![key(Key::Tab)], 60);
+        assert!(launcher.actions_of.is_some());
+        frames(&mut launcher, vec![key(Key::Escape)], 1);
+        assert!(launcher.actions_of.is_none());
+        assert_eq!(launcher.selected, 40);
+        assert!(
+            (launcher.scroll_offset - scrolled).abs() < 0.5,
+            "back at {} instead of {scrolled}",
+            launcher.scroll_offset
+        );
     }
 
     #[test]
