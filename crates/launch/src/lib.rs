@@ -78,6 +78,16 @@ pub fn command(
     if !entry.terminal {
         return Ok(argv);
     }
+    in_terminal(argv, terminal, is_installed)
+}
+
+/// `argv` run in `terminal` when given, otherwise in the first known terminal for which
+/// `is_installed` says yes.
+fn in_terminal(
+    argv: Vec<String>,
+    terminal: Option<&[String]>,
+    is_installed: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, LaunchError> {
     if let Some(terminal) = terminal.filter(|terminal| !terminal.is_empty()) {
         return Ok(terminal.iter().cloned().chain(argv).collect());
     }
@@ -86,6 +96,40 @@ pub fn command(
         .find(|terminal| is_installed(terminal[0]))
         .ok_or(LaunchError::NoTerminal)?;
     Ok(terminal.iter().map(|part| part.to_string()).chain(argv).collect())
+}
+
+/// The shell command line for a command picked from the list: `program` with what was
+/// typed after the query's first word as its arguments (`ping 1.1.1.1` with `ping`
+/// picked), or the query as typed when no program was picked.
+pub fn command_line(program: Option<&str>, query: &str) -> String {
+    let Some(program) = program else { return query.trim().to_string() };
+    let arguments = query.trim().split_once(char::is_whitespace).map(|(_, rest)| rest.trim());
+    match arguments {
+        Some(arguments) if !arguments.is_empty() => format!("{} {arguments}", quote(program)),
+        _ => quote(program),
+    }
+}
+
+/// `word` as one shell word: as it is when nothing in it is special, else single-quoted.
+fn quote(word: &str) -> String {
+    let plain = !word.is_empty()
+        && word.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._+-/,:@%=".contains(&byte));
+    if plain { word.to_string() } else { format!("'{}'", word.replace('\'', r"'\''")) }
+}
+
+/// The argv running the shell command `line` with `/bin/sh`, so `~`, `$VAR` and pipes
+/// work as typed; in a terminal (see [`command`]) when `terminal_wanted`.
+pub fn shell_command(
+    line: &str,
+    terminal_wanted: bool,
+    terminal: Option<&[String]>,
+    is_installed: impl Fn(&str) -> bool,
+) -> Result<Vec<String>, LaunchError> {
+    if line.trim().is_empty() {
+        return Err(LaunchError::Exec(ExecError::Empty));
+    }
+    let argv = vec!["/bin/sh".to_string(), "-c".to_string(), line.to_string()];
+    if terminal_wanted { in_terminal(argv, terminal, is_installed) } else { Ok(argv) }
 }
 
 /// The variables apps read an activation token from: `XDG_ACTIVATION_TOKEN` (Wayland)
@@ -271,6 +315,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("the child did not write its cgroup");
+    }
+
+    #[test]
+    fn a_picked_command_gets_the_typed_arguments() {
+        assert_eq!(command_line(Some("ping"), "pin 1.1.1.1  -c 3 "), "ping 1.1.1.1  -c 3");
+        assert_eq!(command_line(Some("htop"), "  hto "), "htop");
+        assert_eq!(command_line(None, " ls ~ | wc -l "), "ls ~ | wc -l");
+    }
+
+    #[test]
+    fn program_names_the_shell_would_change_are_quoted() {
+        assert_eq!(command_line(Some("["), "[ -d /tmp ]"), "'[' -d /tmp ]");
+        assert_eq!(command_line(Some("it's"), "it"), r"'it'\''s'");
+        assert_eq!(command_line(Some("x86_64-linux-gnu-gcc-14"), "gcc"), "x86_64-linux-gnu-gcc-14");
+    }
+
+    #[test]
+    fn commands_run_in_the_shell_and_in_a_terminal_on_request() {
+        let argv = shell_command("ls ~", false, None, |_| true).expect("command");
+        assert_eq!(argv, ["/bin/sh", "-c", "ls ~"]);
+        let argv = shell_command("htop", true, None, |program| program == "foot").expect("command");
+        assert_eq!(argv, ["foot", "/bin/sh", "-c", "htop"]);
+        assert!(matches!(shell_command(" ", false, None, |_| true), Err(LaunchError::Exec(_))));
     }
 
     #[test]

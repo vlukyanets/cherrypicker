@@ -38,6 +38,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    Windows tab on GNOME or KDE). Windows lists the open windows with their app's icon
    and name, the query kept; Enter on a window on another workspace focuses it there.
    Tab as the very first key, then typing: the text goes into the field.
+   The Commands tab lists the programs on `PATH`. `notify-send hi there` shows a
+   notification; `htop` with Shift+Enter opens it in a terminal; `ls ~ | wc -l >
+   /tmp/n` (not listed) runs as typed and writes the file.
 7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.

@@ -8,7 +8,7 @@ use std::sync::{Arc, LazyLock};
 use cherrypicker_desktop::entry::DesktopEntry;
 use cherrypicker_desktop::exec::{self, ExecContext};
 use cherrypicker_desktop::icon::{IconLookup, icon_dirs};
-use cherrypicker_desktop::program::find_program;
+use cherrypicker_desktop::program::{find_program, programs_on_path};
 use cherrypicker_index::{
     Environment, gsettings_icon_theme, icon_theme, load, load_history, save_history,
 };
@@ -16,7 +16,7 @@ use cherrypicker_launch::dbus::{self, ActivationError};
 use cherrypicker_launch::{LaunchError, Launched, Scope};
 use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
-use cherrypicker_ui::launcher::{Item, Launcher, List};
+use cherrypicker_ui::launcher::{Choice, Item, Launcher, List};
 
 use crate::config::Config;
 
@@ -94,9 +94,20 @@ fn main() -> ExitCode {
         let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
         LazyLock::force(&icons_index).entries.iter().map(|entry| find(&entry.icon)).collect()
     });
+    let path_var = env.path.clone();
+    // Read when the tab is first shown: the apps should not wait for the whole PATH.
+    let commands = List::loading("Commands", move || {
+        programs_on_path(path_var.as_deref()).iter().map(|name| Item::new(name)).collect()
+    })
+    .with_hint("Run a command")
+    .with_messages("Reading the programs on PATH…", "No matching commands")
+    .matching_first_word()
+    .taking_query("Enter runs it as typed");
+    // The list indexes below follow this order.
     let mut launcher = Launcher::new()
         .list(apps)
         .windows()
+        .list(commands)
         .with_style(config.style())
         .with_fallback_font(config.fallback_font());
     let (width, height) = config.window_size();
@@ -110,11 +121,35 @@ fn main() -> ExitCode {
     };
     // The window is closed: a new launcher may open while this one starts the app.
     drop(instance);
-    // Something was chosen only from a list that was read, so this does not wait.
     let Some(chosen) = launcher.chosen() else {
         return ExitCode::SUCCESS;
     };
-    let Index { entries, history } = LazyLock::force(&index);
+    let token = exit.activation_token.as_deref();
+    match chosen.list {
+        APPS => launch_app(chosen, &env, &config, &index, history_path.as_deref(), token),
+        COMMANDS => {
+            let program = launcher.item(chosen).map(|item| item.title.as_str());
+            run_command(program, chosen, &env, &config, token)
+        }
+        _ => ExitCode::SUCCESS,
+    }
+}
+
+/// The lists, in the order they are added to the launcher.
+const APPS: usize = 0;
+const COMMANDS: usize = 1;
+
+/// Starts the app (or its action) picked from the apps and records it in the history.
+fn launch_app(
+    chosen: &Choice,
+    env: &Environment,
+    config: &Config,
+    index: &SharedIndex,
+    history_path: Option<&Path>,
+    token: Option<&str>,
+) -> ExitCode {
+    // Something was chosen only from a list that was read, so this does not wait.
+    let Index { entries, history } = LazyLock::force(index);
     let mut history = history.clone();
     let Some(entry) = chosen.item.and_then(|item| entries.get(item)) else {
         return ExitCode::SUCCESS;
@@ -124,7 +159,6 @@ fn main() -> ExitCode {
     let terminal = config.launch.terminal.as_deref();
     let app_id = entry.id.strip_suffix(".desktop").unwrap_or(&entry.id);
     let scope = Scope { app_id, description: &entry.name };
-    let token = exit.activation_token.as_deref();
     let from_command_line = || {
         cherrypicker_launch::command(entry, action, terminal, is_installed).and_then(|argv| {
             cherrypicker_launch::spawn(&argv, entry.working_dir.as_deref(), token, Some(scope))
@@ -151,7 +185,7 @@ fn main() -> ExitCode {
                 );
             }
             history.record_launch(&entry.id, unix_now());
-            if let Some(path) = &history_path
+            if let Some(path) = history_path
                 && let Err(error) = save_history(path, &history, unix_now())
             {
                 eprintln!(
@@ -163,6 +197,40 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             eprintln!("cherrypicker: {}: {error}", entry.name);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Runs the command picked (`program`, with the typed arguments) or typed, through the
+/// shell in the home directory; in a terminal when picked with Shift+Enter.
+fn run_command(
+    program: Option<&str>,
+    chosen: &Choice,
+    env: &Environment,
+    config: &Config,
+    token: Option<&str>,
+) -> ExitCode {
+    let line = cherrypicker_launch::command_line(program, &chosen.query);
+    let is_installed = |program: &str| find_program(program, env.path.as_deref()).is_some();
+    let terminal = config.launch.terminal.as_deref();
+    // The scope is named after the program, as an app's is after its ID.
+    let first_word = line.split_whitespace().next().unwrap_or("command");
+    let app_id = program.unwrap_or_else(|| first_word.rsplit('/').next().unwrap_or(first_word));
+    let scope = Scope { app_id, description: &line };
+    let home = env.home().and_then(Path::to_str);
+    let launched =
+        cherrypicker_launch::shell_command(&line, chosen.alternate, terminal, is_installed)
+            .and_then(|argv| cherrypicker_launch::spawn(&argv, home, token, Some(scope)));
+    match launched {
+        Ok(launched) => {
+            if let Some(error) = launched.scope_error {
+                eprintln!("cherrypicker: {line} runs without its own systemd scope: {error}");
+            }
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("cherrypicker: {line}: {error}");
             ExitCode::FAILURE
         }
     }

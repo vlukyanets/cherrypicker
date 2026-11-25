@@ -1,4 +1,5 @@
-//! Finding executables, for `TryExec` and for picking a terminal.
+//! Finding executables: for `TryExec`, for picking a terminal, and to list the commands
+//! that can be run.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -20,6 +21,24 @@ pub fn find_program(name: &str, path_var: Option<&str>) -> Option<PathBuf> {
         .filter(|dir| dir.is_absolute())
         .map(|dir| dir.join(name))
         .find(|candidate| is_executable(candidate))
+}
+
+/// The names of the executables in `path_var` (the `PATH` value), sorted, each once (the
+/// first directory has it, as for the shell). Relative entries and names that are not
+/// UTF-8 are skipped.
+pub fn programs_on_path(path_var: Option<&str>) -> Vec<String> {
+    let mut names = std::collections::BTreeSet::new();
+    let dirs = path_var.unwrap_or("").split(':').map(Path::new).filter(|dir| dir.is_absolute());
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let Ok(name) = entry.file_name().into_string() else { continue };
+            if !names.contains(&name) && is_executable(&entry.path()) {
+                names.insert(name);
+            }
+        }
+    }
+    names.into_iter().collect()
 }
 
 fn is_executable(path: &Path) -> bool {
@@ -53,6 +72,24 @@ mod tests {
         assert_eq!(find_program("missing", Some(&path_var)), None);
         assert_eq!(find_program("tool", None), None);
         assert_eq!(find_program("", Some(&path_var)), None);
+    }
+
+    #[test]
+    fn lists_the_executables_on_path_once_each() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let (first, second) = (root.path().join("first"), root.path().join("second"));
+        std::fs::create_dir_all(first.join("subdir")).expect("create dir");
+        std::fs::create_dir_all(&second).expect("create dir");
+        make(&first.join("zed"), 0o755);
+        make(&first.join("both"), 0o755);
+        make(&first.join("notes.txt"), 0o644);
+        make(&second.join("both"), 0o755);
+        make(&second.join("awk"), 0o755);
+        std::os::unix::fs::symlink(second.join("awk"), first.join("gawk")).expect("symlink");
+        let path_var = format!("relative:{}:{}:/no/such/dir", first.display(), second.display());
+
+        assert_eq!(programs_on_path(Some(&path_var)), ["awk", "both", "gawk", "zed"]);
+        assert!(programs_on_path(None).is_empty());
     }
 
     #[test]

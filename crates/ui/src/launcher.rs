@@ -72,7 +72,8 @@ pub struct List {
     no_match_text: String,
     icon_source: Option<IconSource>,
     match_first_word: bool,
-    takes_query: bool,
+    /// What the list says when nothing matches and Enter takes the query itself.
+    takes_query: Option<String>,
     /// Started the first time the list is shown.
     loader: Option<Loader>,
     receiver: Option<Receiver<Vec<Item>>>,
@@ -112,7 +113,7 @@ impl List {
             no_match_text: "No matches".into(),
             icon_source: None,
             match_first_word: false,
-            takes_query: false,
+            takes_query: None,
             loader: None,
             receiver: None,
             loaded: false,
@@ -155,9 +156,10 @@ impl List {
     }
 
     /// Enter with nothing matching picks the query itself ([`Choice::item`] is `None`):
-    /// a command that is not listed, a dmenu answer of one's own.
-    pub fn taking_query(mut self) -> List {
-        self.takes_query = true;
+    /// a command that is not listed, a dmenu answer of one's own. The list then says
+    /// `message` instead of that nothing matches.
+    pub fn taking_query(mut self, message: &str) -> List {
+        self.takes_query = Some(message.to_string());
         self
     }
 
@@ -454,6 +456,11 @@ impl Launcher {
         self.chosen.as_ref()
     }
 
+    /// The item `choice` picked, if it picked one rather than the query.
+    pub fn item(&self, choice: &Choice) -> Option<&Item> {
+        self.lists.get(choice.list)?.items.get(choice.item?)
+    }
+
     /// The list the current tab shows, if it shows one.
     fn current(&self) -> Option<(usize, &List)> {
         match self.tab {
@@ -571,7 +578,9 @@ impl Launcher {
         let (item, action) = match (self.results.get(row), &self.actions_of) {
             (Some(&index), Some(actions)) => (Some(actions.item), Some(index)),
             (Some(&index), None) => (Some(index), None),
-            (None, _) if items.takes_query && !self.query.trim().is_empty() => (None, None),
+            (None, _) if items.takes_query.is_some() && !self.query.trim().is_empty() => {
+                (None, None)
+            }
             (None, _) => return None,
         };
         Some(Choice { list, item, action, query: self.query.clone(), alternate })
@@ -701,8 +710,8 @@ impl Launcher {
             (Tab::List(_), Some(_)) => "No matching actions",
             (Tab::List(index), None) => match self.lists.get(index) {
                 Some(list) if !list.loaded => &list.loading_text,
-                Some(list) if list.takes_query && !self.query.trim().is_empty() => {
-                    "Enter takes the text as it is"
+                Some(List { takes_query: Some(message), .. }) if !self.query.trim().is_empty() => {
+                    message
                 }
                 Some(list) => &list.no_match_text,
                 None => "",
@@ -1267,7 +1276,7 @@ mod tests {
     fn commands(names: &[&str]) -> List {
         List::new("Commands", names.iter().map(|name| Item::new(name)).collect())
             .matching_first_word()
-            .taking_query()
+            .taking_query("Enter runs it as typed")
     }
 
     #[test]
