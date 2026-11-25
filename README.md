@@ -100,6 +100,11 @@ fallback_index = 0   # the face inside a .ttc collection
 
 [launch]
 # terminal = ["foot"]      # for Terminal=true apps; the app's command is appended
+
+[power]
+# Commands of your own for the Power tab; logind is used when unset.
+# lock = ["swaylock", "-f"]
+# logout = ["niri", "msg", "action", "quit"]
 ```
 
 A mistake in the file is reported on stderr and the defaults are used, so the launcher
@@ -115,7 +120,7 @@ always opens.
 | Ctrl+V, Shift+Insert | paste from the clipboard (line breaks become spaces) |
 | Enter, click | start the selected app, or bring up the selected window |
 | Shift+Enter | run the selected command in a terminal |
-| Tab, Shift+Tab, click on a tab | switch between the apps, the open windows and the commands |
+| Tab, Shift+Tab, click on a tab | switch between the apps, the open windows, the commands and the power actions |
 | Right at the end of the query, right click, click on › | list the app's actions |
 | Escape, Left at the start of the query, Backspace in an empty query | back from the actions to the apps |
 | Escape | close |
@@ -134,6 +139,12 @@ the program and the rest are its arguments: `ping 1.1.1.1` runs `ping 1.1.1.1`. 
 command that is not listed (a path, a pipe) runs as typed. Commands run through
 `/bin/sh` in your home directory, in their own systemd scope like apps; Shift+Enter runs
 one in a terminal instead (the terminal closes when the command ends).
+
+The Power tab locks the screen, suspends, hibernates, logs out, restarts and shuts
+down through systemd-logind, offering only what logind allows on this machine. Log out,
+restart and shut down ask for a second Enter. Locking through logind needs a locker that
+listens for it (swayidle and hypridle do); otherwise set your own `lock` command, and
+`logout` too if you like, in the `[power]` section below.
 
 Shortcuts work by key position, so they work the same in any layout.
 

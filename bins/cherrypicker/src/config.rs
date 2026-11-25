@@ -16,6 +16,7 @@ pub struct Config {
     pub icons: Icons,
     pub fonts: Fonts,
     pub launch: Launch,
+    pub power: Power,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -75,6 +76,17 @@ pub struct Fonts {
 pub struct Launch {
     /// The command terminal apps run in, e.g. `["foot"]` or `["alacritty", "-e"]`.
     pub terminal: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Power {
+    /// Locks the screen, e.g. `["swaylock"]`; logind's lock signal when unset (which a
+    /// locker has to listen for, as swayidle and hypridle do).
+    pub lock: Option<Vec<String>>,
+    /// Ends the session, e.g. `["niri", "msg", "action", "quit"]`; logind ends it when
+    /// unset.
+    pub logout: Option<Vec<String>>,
 }
 
 /// A colour written as `#rrggbb` or `#rrggbbaa`.
@@ -237,6 +249,9 @@ mod tests {
 
             [launch]
             terminal = ["foot"]
+
+            [power]
+            lock = ["swaylock", "-f"]
             "##,
         )
         .expect("valid config");
@@ -251,6 +266,8 @@ mod tests {
         assert_eq!(style.text, Style::default().text);
         assert_eq!(config.icons.theme.as_deref(), Some("Papirus-Dark"));
         assert_eq!(config.launch.terminal, Some(vec!["foot".to_string()]));
+        assert_eq!(config.power.lock, Some(vec!["swaylock".to_string(), "-f".to_string()]));
+        assert_eq!(config.power.logout, None);
         assert_eq!(
             config.fallback_font(),
             Some((PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"), 6))

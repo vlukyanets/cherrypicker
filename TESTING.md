@@ -9,7 +9,7 @@ cargo test --workspace --all-features
 ```
 
 Tests that need a user systemd and a session bus (starting apps in their own scope,
-D-Bus activation) are ignored by default; on a desktop, run them with:
+D-Bus activation) or logind (what the power tab offers) are ignored by default; on a desktop, run them with:
 
 ```sh
 cargo test -p cherrypicker-launch -- --ignored
@@ -41,6 +41,10 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    The Commands tab lists the programs on `PATH`. `notify-send hi there` shows a
    notification; `htop` with Shift+Enter opens it in a terminal; `ls ~ | wc -l >
    /tmp/n` (not listed) runs as typed and writes the file.
+   The Power tab lists Lock, Suspend, Hibernate (only with swap to resume from), Log
+   Out, Restart, Shut Down, with icons. Enter on Shut Down shows "Press Enter again to
+   shut down" and does nothing yet; Up then Down takes that back. Lock locks the screen
+   (with a `lock` command in `[power]`, that command runs instead).
 7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.

@@ -6,6 +6,7 @@
 //! systemd scope ([`scope`]).
 
 pub mod dbus;
+pub mod power;
 pub mod scope;
 
 use std::fmt;

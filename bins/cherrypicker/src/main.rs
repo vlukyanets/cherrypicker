@@ -3,7 +3,7 @@
 use std::os::fd::AsFd;
 use std::path::Path;
 use std::process::ExitCode;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 
 use cherrypicker_desktop::entry::DesktopEntry;
 use cherrypicker_desktop::exec::{self, ExecContext};
@@ -13,6 +13,7 @@ use cherrypicker_index::{
     Environment, gsettings_icon_theme, icon_theme, load, load_history, save_history,
 };
 use cherrypicker_launch::dbus::{self, ActivationError};
+use cherrypicker_launch::power::{self, PowerAction};
 use cherrypicker_launch::{LaunchError, Launched, Scope};
 use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
@@ -74,6 +75,8 @@ fn main() -> ExitCode {
     let icons_index = Arc::clone(&index);
     let icon_env = env.clone();
     let configured_theme = config.icons.theme.clone();
+    let power_icon_env = env.clone();
+    let power_theme = config.icons.theme.clone();
     // The window shows while the apps are read on another thread.
     let apps = List::loading("Apps", move || {
         let index = LazyLock::force(&items_index);
@@ -87,10 +90,7 @@ fn main() -> ExitCode {
     .with_hint("Search applications")
     .with_messages("Loading applications…", "No matching applications")
     .with_icons(move |size, scale| {
-        let theme = configured_theme
-            .clone()
-            .unwrap_or_else(|| icon_theme(icon_env.config_home().as_deref(), gsettings_icon_theme));
-        let lookup = IconLookup::new(icon_dirs(icon_env.home(), &icon_env.data_dirs()), &theme);
+        let lookup = icon_lookup(&icon_env, configured_theme.as_deref());
         let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
         LazyLock::force(&icons_index).entries.iter().map(|entry| find(&entry.icon)).collect()
     });
@@ -103,11 +103,34 @@ fn main() -> ExitCode {
     .with_messages("Reading the programs on PATH…", "No matching commands")
     .matching_first_word()
     .taking_query("Enter runs it as typed");
+    // What logind allows, asked when the tab is first shown; the icons and the action
+    // picked are looked up in it.
+    let power_actions: Arc<OnceLock<Vec<PowerAction>>> = Arc::default();
+    let listed_actions = Arc::clone(&power_actions);
+    let icon_actions = Arc::clone(&power_actions);
+    let power = List::loading("Power", move || {
+        listed_actions
+            .get_or_init(power::available)
+            .iter()
+            .map(|&action| power_item(action))
+            .collect()
+    })
+    .with_hint("Lock, suspend, restart…")
+    .with_messages("Asking what this system allows…", "No matching power actions")
+    .with_icons(move |size, scale| {
+        let lookup = icon_lookup(&power_icon_env, power_theme.as_deref());
+        let actions = icon_actions.get().map_or(&[][..], Vec::as_slice);
+        let find = |action: &PowerAction| {
+            action.icons().iter().find_map(|name| lookup.find(name, size, scale))
+        };
+        actions.iter().map(find).collect()
+    });
     // The list indexes below follow this order.
     let mut launcher = Launcher::new()
         .list(apps)
         .windows()
         .list(commands)
+        .list(power)
         .with_style(config.style())
         .with_fallback_font(config.fallback_font());
     let (width, height) = config.window_size();
@@ -131,6 +154,10 @@ fn main() -> ExitCode {
             let program = launcher.item(chosen).map(|item| item.title.as_str());
             run_command(program, chosen, &env, &config, token)
         }
+        POWER => {
+            let action = chosen.item.and_then(|item| power_actions.get()?.get(item));
+            action.map_or(ExitCode::SUCCESS, |&action| run_power(action, &env, &config))
+        }
         _ => ExitCode::SUCCESS,
     }
 }
@@ -138,6 +165,51 @@ fn main() -> ExitCode {
 /// The lists, in the order they are added to the launcher.
 const APPS: usize = 0;
 const COMMANDS: usize = 1;
+const POWER: usize = 2;
+
+/// The icon theme's files, from the configured theme or the desktop's.
+fn icon_lookup(env: &Environment, configured_theme: Option<&str>) -> IconLookup {
+    let theme = configured_theme.map_or_else(
+        || icon_theme(env.config_home().as_deref(), gsettings_icon_theme),
+        str::to_string,
+    );
+    IconLookup::new(icon_dirs(env.home(), &env.data_dirs()), &theme)
+}
+
+fn power_item(action: PowerAction) -> Item {
+    Item {
+        haystack: Haystack::new(action.title(), action.keywords().iter().copied()),
+        confirm: action.confirm().map(str::to_string),
+        ..Item::new(action.title())
+    }
+}
+
+/// Locks, logs out or powers off: by the configured command for lock and log out when
+/// there is one, otherwise through logind.
+fn run_power(action: PowerAction, env: &Environment, config: &Config) -> ExitCode {
+    let own_command = match action {
+        PowerAction::Lock => config.power.lock.as_deref(),
+        PowerAction::LogOut => config.power.logout.as_deref(),
+        _ => None,
+    };
+    let done = match own_command.filter(|argv| !argv.is_empty()) {
+        Some(argv) => {
+            let scope = Scope { app_id: &argv[0], description: action.title() };
+            let home = env.home().and_then(Path::to_str);
+            cherrypicker_launch::spawn(argv, home, None, Some(scope))
+                .map(drop)
+                .map_err(|error| error.to_string())
+        }
+        None => power::run(action),
+    };
+    match done {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("cherrypicker: {}: {error}", action.title());
+            ExitCode::FAILURE
+        }
+    }
+}
 
 /// Starts the app (or its action) picked from the apps and records it in the history.
 fn launch_app(
