@@ -83,6 +83,8 @@ key has a default; this file lists them all:
 ```toml
 [ui]
 theme = "dark"       # or "light"
+# font = "JetBrains Mono"   # a name as `fc-list : family` shows it, or a font file;
+                            # the built-in Hack when unset
 font_size = 16       # list titles; the search field and the details scale with it
 # For characters the built-in fonts lack (Chinese, Japanese, Thai, …). When unset,
 # fc-match finds one, only once such a character is on screen.

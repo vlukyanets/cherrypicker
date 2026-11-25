@@ -17,6 +17,7 @@ use cherrypicker_launch::power::{self, PowerAction};
 use cherrypicker_launch::{LaunchError, Launched, Scope};
 use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
+use cherrypicker_ui::FontFace;
 use cherrypicker_ui::launcher::{Choice, Item, Launcher, List};
 
 use crate::cli::Command;
@@ -54,6 +55,20 @@ fn main() -> ExitCode {
     }
 }
 
+/// Finds the configured font on another thread, while the window is being set up
+/// (fc-match takes about as long as that); the launcher waits for it before its first
+/// frame. Without one, or when it is not found (said on stderr), the built-in font draws.
+fn find_font(config: &Config) -> impl FnOnce() -> Option<FontFace> + 'static {
+    let search = config.ui.font.clone().map(|name| {
+        std::thread::spawn(move || {
+            cherrypicker_ui::find_font(&name)
+                .inspect_err(|error| eprintln!("cherrypicker: {error}; using the built-in font"))
+                .ok()
+        })
+    });
+    move || search?.join().ok().flatten()
+}
+
 /// Reads `config.toml`; a broken file is reported and the defaults are used, so the
 /// window always opens.
 fn load_config(env: &Environment) -> Config {
@@ -82,7 +97,8 @@ fn dmenu(prompt: Option<&str>, env: &Environment) -> ExitCode {
     let mut picker = Launcher::new()
         .list(lines)
         .with_style(config.style())
-        .with_fallback_font(config.fallback_font());
+        .with_fallback_font(config.fallback_font())
+        .with_font(find_font(&config));
     let (width, height) = config.window_size();
     if let Err(error) = cherrypicker_ui::run(&mut picker, width, height, None) {
         eprintln!("cherrypicker: {error}");
@@ -184,7 +200,8 @@ fn launcher(env: Environment) -> ExitCode {
         .list(commands)
         .list(power)
         .with_style(config.style())
-        .with_fallback_font(config.fallback_font());
+        .with_fallback_font(config.fallback_font())
+        .with_font(find_font(&config));
     let (width, height) = config.window_size();
     let close_when_readable = instance.as_ref().map(|guard| guard.listener.as_fd());
     let exit = match cherrypicker_ui::run(&mut launcher, width, height, close_when_readable) {

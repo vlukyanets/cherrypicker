@@ -23,6 +23,9 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct Ui {
     pub theme: Theme,
+    /// The font to draw the text with: a name as `fc-list : family` shows it, or a font
+    /// file. egui's built-in Hack when unset.
+    pub font: Option<String>,
     /// The size of the list titles; the search field and the details scale with it.
     pub font_size: f32,
     /// The font for characters the built-in fonts lack (CJK, …); found with
@@ -137,6 +140,7 @@ impl Default for Ui {
     fn default() -> Ui {
         Ui {
             theme: Theme::default(),
+            font: None,
             font_size: Style::default().title_size,
             fallback_font: None,
             fallback_font_index: 0,
@@ -251,6 +255,7 @@ mod tests {
             r##"
             [ui]
             theme = "light"
+            font = "Inter"
             font_size = 18
             fallback_font = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
             fallback_font_index = 6
@@ -284,6 +289,7 @@ mod tests {
         assert_eq!(style.title_size, 18.0);
         assert_eq!((style.query_size, style.detail_size), (22.5, 14.625));
         assert_eq!(style.theme, egui::Theme::Light);
+        assert_eq!(config.ui.font.as_deref(), Some("Inter"));
         assert_eq!(style.row_height, 56.0);
         assert_eq!(style.rows_per_notch, 3.0);
         assert_eq!(style.corner_radius, 0);

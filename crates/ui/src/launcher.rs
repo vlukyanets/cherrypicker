@@ -13,7 +13,7 @@ use egui::{
     TextureHandle, TextureOptions, pos2, vec2,
 };
 
-use crate::fonts::{FallbackFonts, FontFace};
+use crate::fonts::{self, FallbackFonts, FontFace};
 use crate::icons;
 use crate::shell::{Flow, View};
 use crate::windows::{Window, WindowId};
@@ -342,6 +342,8 @@ pub struct Launcher {
     chosen: Option<Choice>,
     style: Style,
     fallback_font: Option<FontFace>,
+    /// Finds the font to draw the text with, on the first frame; usually done by then.
+    font: Option<Box<dyn FnOnce() -> Option<FontFace>>>,
 }
 
 /// Rows and labels take clicks but never the focus: the search field keeps it, so keys
@@ -442,6 +444,7 @@ impl Launcher {
             chosen: None,
             style: Style::default(),
             fallback_font: None,
+            font: None,
         }
     }
 
@@ -465,6 +468,14 @@ impl Launcher {
     /// this is not set.
     pub fn with_fallback_font(mut self, face: Option<FontFace>) -> Launcher {
         self.fallback_font = face;
+        self
+    }
+
+    /// The font to draw the text with instead of the built-in one, which still draws
+    /// what it lacks. `find` is called before the first frame and waited for: start the
+    /// search early, on another thread (see [`crate::find_font`]).
+    pub fn with_font(mut self, find: impl FnOnce() -> Option<FontFace> + 'static) -> Launcher {
+        self.font = Some(Box::new(find));
         self
     }
 
@@ -776,6 +787,9 @@ impl View for Launcher {
             options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
         });
         ctx.add_font_provider(Arc::new(FallbackFonts::new(self.fallback_font.clone())));
+        if let Some(face) = self.font.take().and_then(|find| find()) {
+            fonts::install(ctx, &face);
+        }
         if let Tab::List(index) = self.tab
             && let Some(list) = self.lists.get_mut(index)
             && list.start_loading(ctx)
@@ -1284,6 +1298,24 @@ mod tests {
 
     /// Tab or an arrow as the very first key came before the field had its focus lock,
     /// so egui moved the focus to a clickable row and what was typed next was lost.
+    /// A file that turns out not to be a font is left out: egui would panic on it.
+    #[test]
+    fn draws_with_the_configured_font_before_the_built_in_ones() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first_font = |font: Vec<u8>| {
+            let path = dir.path().join("font.ttf");
+            std::fs::write(&path, font).expect("write file");
+            let mut launcher = apps(vec![app("Files")]).with_font(move || Some((path, 0)));
+            let (ctx, flow) = press(&mut launcher, vec![text("fi")]);
+            assert_eq!((flow, launcher.query.as_str()), (Flow::Continue, "fi"));
+            ctx.fonts(|fonts| {
+                fonts.definitions().families[&egui::FontFamily::Monospace].first().cloned()
+            })
+        };
+        assert_eq!(first_font(fonts::tests::hack()).as_deref(), Some(fonts::OWN_FONT));
+        assert_eq!(first_font(b"not really a font".to_vec()).as_deref(), Some("Hack"));
+    }
+
     #[test]
     fn typing_after_tab_or_an_arrow_as_the_first_key_reaches_the_field() {
         for first in [Key::Tab, Key::ArrowDown, Key::ArrowUp] {

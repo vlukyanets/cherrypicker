@@ -1,8 +1,9 @@
-//! Fallback fonts for characters the built-in fonts lack (CJK, Thai, …).
+//! Fonts from the system: one named in the config to draw the text with, and fallbacks
+//! for characters the built-in fonts lack (CJK, Thai, …).
 //!
 //! egui asks a font provider only when no installed font has a glyph, once per
 //! (family, character), so nothing here runs while every text is Latin or Cyrillic.
-//! The font comes from the config when one is set, otherwise from `fc-match`.
+//! The fallback comes from the config when one is set, otherwise from `fc-match`.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -62,6 +63,93 @@ impl FontProvider for FallbackFonts {
         Some(FontInsert::new(&name, FontData::from_blob(data, face.1), families))
     }
 }
+
+/// The face fontconfig has for `name` (`Inter`, `JetBrains Mono:style=Bold`), or
+/// `name` itself when it is a path to a font file; checked to be a font egui can load.
+/// The error says what to do. Takes as long as starting fc-match, about 10–20 ms: call
+/// it off the startup path.
+pub fn find(name: &str) -> Result<FontFace, String> {
+    let face = if name.contains('/') {
+        (PathBuf::from(name), 0)
+    } else {
+        let output = std::process::Command::new("fc-match")
+            .arg("--format=%{family}\\n%{file}\\n%{index}")
+            .arg(name)
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .map_err(|error| format!("cannot run fc-match to find the font {name:?}: {error}"))?;
+        let answer = String::from_utf8_lossy(&output.stdout);
+        matched(&answer, name).ok_or_else(|| {
+            format!("no installed font is called {name:?}; `fc-list : family` lists them")
+        })?
+    };
+    let data = map_file(&face.0)
+        .ok_or_else(|| format!("cannot read the font file {}", face.0.display()))?;
+    if !loadable((*data).as_ref(), face.1) {
+        return Err(format!("{} is not a font file (TTF, OTF or TTC)", face.0.display()));
+    }
+    Ok(face)
+}
+
+/// The face in fc-match's answer (families, file and index, a line each) when one of
+/// its families is the one asked for, in any case.
+fn matched(answer: &str, name: &str) -> Option<FontFace> {
+    let mut lines = answer.lines();
+    let (families, file) = (lines.next()?, lines.next()?);
+    let index = lines.next().and_then(|index| index.parse().ok()).unwrap_or(0);
+    let wanted = name.split(':').next().unwrap_or(name).trim();
+    families
+        .split(',')
+        .any(|family| family.trim().eq_ignore_ascii_case(wanted))
+        .then(|| (PathBuf::from(file), index))
+}
+
+/// Whether egui can load face `index` of `data`. egui panics on a font it cannot load,
+/// so these are the checks its parser (read-fonts' `FontRef::from_index`) makes up front;
+/// the tables themselves are read lazily and their faults only lose glyphs.
+fn loadable(data: &[u8], index: u32) -> bool {
+    let u32_at = |at: usize| {
+        let bytes = data.get(at..at.checked_add(4)?)?;
+        Some(u32::from_be_bytes(bytes.try_into().ok()?))
+    };
+    // A collection's header and a font's table directory are 12 bytes at least.
+    let directory = if data.len() >= 12 && data.starts_with(b"ttcf") {
+        let fonts = u32_at(8).unwrap_or(0);
+        if index >= fonts {
+            return false;
+        }
+        match u32_at(12 + 4 * index as usize) {
+            Some(offset) => offset as usize,
+            None => return false,
+        }
+    } else if index == 0 {
+        0
+    } else {
+        return false;
+    };
+    const VERSIONS: [u32; 3] =
+        [0x0001_0000, u32::from_be_bytes(*b"OTTO"), u32::from_be_bytes(*b"true")];
+    data.len().saturating_sub(directory) >= 12
+        && u32_at(directory).is_some_and(|version| VERSIONS.contains(&version))
+}
+
+/// The configured font, put before the built-in ones: they still draw what it lacks.
+/// Not installed when it cannot be read or is no font.
+pub(crate) fn install(ctx: &egui::Context, face: &FontFace) -> bool {
+    let Some(data) = map_file(&face.0).filter(|data| loadable((**data).as_ref(), face.1)) else {
+        return false;
+    };
+    let families = [FontFamily::Monospace, FontFamily::Proportional]
+        .into_iter()
+        .map(|family| InsertFontFamily { family, priority: FontPriority::Highest })
+        .collect();
+    ctx.add_font(FontInsert::new(OWN_FONT, FontData::from_blob(data, face.1), families));
+    true
+}
+
+/// The name egui knows the configured font by.
+pub(crate) const OWN_FONT: &str = "cherrypicker:font";
 
 /// Whether fontconfig's charset (`"20-7e a0-17f 3000"`, hex code points and ranges)
 /// contains `c`.
@@ -123,7 +211,7 @@ fn map_file(path: &Path) -> Option<Arc<dyn AsRef<[u8]> + Send + Sync>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -136,6 +224,52 @@ mod tests {
         assert!(!charset_contains(charset, 'ก'));
         assert!(!charset_contains("", 'A'));
         assert!(!charset_contains("zz-yy", 'A'));
+    }
+
+    #[test]
+    fn takes_the_font_fc_match_finds_only_when_it_is_the_one_asked_for() {
+        let inter = "Inter,Inter Display\n/usr/share/fonts/inter/Inter.ttc\n2";
+        let face = Some((PathBuf::from("/usr/share/fonts/inter/Inter.ttc"), 2));
+        assert_eq!(matched(inter, "Inter"), face);
+        assert_eq!(matched(inter, "inter display:style=Bold"), face);
+        // fc-match answers with its best font for a name nothing has.
+        assert_eq!(matched("DejaVu Sans\n/usr/share/fonts/DejaVuSans.ttf\n0", "Intr"), None);
+        assert_eq!(matched("", "Inter"), None);
+    }
+
+    /// egui's own Hack, as a font file of one's own would be.
+    pub(crate) fn hack() -> Vec<u8> {
+        egui::FontDefinitions::default().font_data["Hack"].bytes().to_vec()
+    }
+
+    #[test]
+    fn takes_a_font_file_by_its_path_when_egui_can_load_it() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let font = dir.path().join("My Font.ttf");
+        std::fs::write(&font, hack()).expect("write file");
+        assert_eq!(find(font.to_str().expect("utf-8")), Ok((font.clone(), 0)));
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, b"not really a font").expect("write file");
+        assert!(
+            find(text.to_str().expect("utf-8")).is_err_and(|error| error.contains("not a font"))
+        );
+        assert!(find("/no/such/font.ttf").is_err());
+    }
+
+    #[test]
+    fn checks_what_egui_would_panic_on() {
+        let hack = hack();
+        assert!(loadable(&hack, 0));
+        assert!(!loadable(&hack, 1), "a single font has face 0 only");
+        assert!(!loadable(b"not really a font", 0));
+        assert!(!loadable(&hack[..8], 0));
+        // A collection of one font, whose table directory starts at byte 16.
+        let mut collection = b"ttcf\0\x01\0\0\0\0\0\x01\0\0\0\x10".to_vec();
+        collection.extend_from_slice(&hack[..12]);
+        assert!(loadable(&collection, 0));
+        assert!(!loadable(&collection, 1));
+        collection[12..16].copy_from_slice(&1000u32.to_be_bytes());
+        assert!(!loadable(&collection, 0), "the directory lies past the end");
     }
 
     #[test]
