@@ -1,5 +1,6 @@
-//! The launcher view: a search field over a list of results, in modes that Tab switches
-//! between: the apps, and the open windows when the compositor lists them.
+//! The launcher view: a search field over a list of results, in tabs that Tab switches
+//! between: lists the caller gives (the apps, commands, a dmenu's lines), and the open
+//! windows when the compositor lists them.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -25,12 +26,12 @@ pub type IconSource = Arc<dyn Fn(u32, u32) -> Vec<Option<PathBuf>> + Send + Sync
 /// Reads the items; runs on a background thread while the window is already shown.
 type Loader = Box<dyn FnOnce() -> Vec<Item> + Send>;
 
-/// How long the first frame waits for the items. When they come this soon (from a warm
-/// disk cache they usually do), the list is in the first frame instead of a "loading"
-/// frame followed by the list one refresh later.
+/// How long a list's first showing waits for its items. When they come this soon (from a
+/// warm disk cache they usually do), they are in that frame instead of a "loading" frame
+/// followed by the list one refresh later.
 const FIRST_FRAME_WAIT: std::time::Duration = std::time::Duration::from_millis(30);
 
-/// One launchable item as the view shows it.
+/// One item as the view shows it.
 #[derive(Debug, Clone)]
 pub struct Item {
     pub title: String,
@@ -43,29 +44,232 @@ pub struct Item {
     /// The app ids its windows may report (the desktop file ID without `.desktop`,
     /// `StartupWMClass`), to show the app's name and icon on them. Case does not matter.
     pub app_ids: Vec<String>,
+    /// Asks for a second Enter, showing this instead of the detail ("Press Enter again
+    /// to restart"): for what is hard to undo.
+    pub confirm: Option<String>,
 }
 
-/// What the list shows; Tab and Shift+Tab go through them in this order.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum Mode {
-    Apps,
-    Windows,
-}
-
-impl Mode {
-    fn label(self) -> &'static str {
-        match self {
-            Mode::Apps => "Apps",
-            Mode::Windows => "Windows",
+impl Item {
+    /// An item found by its title only.
+    pub fn new(title: &str) -> Item {
+        Item {
+            title: title.to_string(),
+            detail: None,
+            haystack: Haystack::new(title, []),
+            weight: 0.0,
+            actions: Vec::new(),
+            app_ids: Vec::new(),
+            confirm: None,
         }
     }
+}
+
+/// One tab of items: the apps, the commands on `PATH`, a dmenu's lines.
+pub struct List {
+    label: String,
+    hint: String,
+    loading_text: String,
+    no_match_text: String,
+    icon_source: Option<IconSource>,
+    match_first_word: bool,
+    takes_query: bool,
+    /// Started the first time the list is shown.
+    loader: Option<Loader>,
+    receiver: Option<Receiver<Vec<Item>>>,
+    /// The items are there (perhaps none); until then the list says it is loading.
+    loaded: bool,
+    items: Vec<Item>,
+    /// The items' haystacks and weights, kept apart so ranking needs no copies.
+    haystacks: Vec<Haystack>,
+    weights: Vec<f64>,
+    icons: Vec<Option<TextureHandle>>,
+    /// The pixels per point the icons were (or are being) drawn for.
+    icon_scale: Option<f32>,
+    /// Decoded icons arriving from the loading thread.
+    icon_receiver: Option<Receiver<(usize, egui::ColorImage)>>,
+}
+
+impl List {
+    /// A list labelled `label` in the tab bar, of `items`.
+    pub fn new(label: &str, items: Vec<Item>) -> List {
+        let mut list = List::empty(label);
+        list.set_items(items);
+        list
+    }
+
+    /// A list whose items `load` reads on a background thread, the first time the list
+    /// is shown. What is typed meanwhile filters the items when they arrive, and Enter
+    /// pressed meanwhile picks the best match then.
+    pub fn loading(label: &str, load: impl FnOnce() -> Vec<Item> + Send + 'static) -> List {
+        List { loader: Some(Box::new(load)), ..List::empty(label) }
+    }
+
+    fn empty(label: &str) -> List {
+        List {
+            label: label.to_string(),
+            hint: "Search".into(),
+            loading_text: "Loading…".into(),
+            no_match_text: "No matches".into(),
+            icon_source: None,
+            match_first_word: false,
+            takes_query: false,
+            loader: None,
+            receiver: None,
+            loaded: false,
+            items: Vec::new(),
+            haystacks: Vec::new(),
+            weights: Vec::new(),
+            icons: Vec::new(),
+            icon_scale: None,
+            icon_receiver: None,
+        }
+    }
+
+    /// The search field's text while it is empty.
+    pub fn with_hint(mut self, hint: &str) -> List {
+        self.hint = hint.to_string();
+        self
+    }
+
+    /// What the list says while its items are read, and when nothing matches.
+    pub fn with_messages(mut self, loading: &str, no_match: &str) -> List {
+        self.loading_text = loading.to_string();
+        self.no_match_text = no_match.to_string();
+        self
+    }
+
+    /// Shows icons, found by `source` once the window knows its scale.
+    pub fn with_icons(
+        mut self,
+        source: impl Fn(u32, u32) -> Vec<Option<PathBuf>> + Send + Sync + 'static,
+    ) -> List {
+        self.icon_source = Some(Arc::new(source));
+        self
+    }
+
+    /// Matches the items against the query's first word only; the rest are arguments
+    /// (`ping 1.1.1.1` finds `ping`).
+    pub fn matching_first_word(mut self) -> List {
+        self.match_first_word = true;
+        self
+    }
+
+    /// Enter with nothing matching picks the query itself ([`Choice::item`] is `None`):
+    /// a command that is not listed, a dmenu answer of one's own.
+    pub fn taking_query(mut self) -> List {
+        self.takes_query = true;
+        self
+    }
+
+    fn set_items(&mut self, items: Vec<Item>) {
+        self.icons = vec![None; items.len()];
+        self.haystacks = items.iter().map(|item| item.haystack.clone()).collect();
+        self.weights = items.iter().map(|item| item.weight).collect();
+        self.items = items;
+        self.loaded = true;
+    }
+
+    /// Starts reading the items if that has not started yet, and waits a moment for them.
+    /// True when they arrived in that moment.
+    fn start_loading(&mut self, ctx: &egui::Context) -> bool {
+        let Some(load) = self.loader.take() else { return false };
+        let (sender, receiver) = channel();
+        // The loader is handed over only once the thread runs, so it is still here to
+        // be run in place if there is no thread.
+        let (job_sender, job) = channel::<Loader>();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new().name("items".into()).spawn(move || {
+            if let Ok(load) = job.recv() {
+                let _ = sender.send(load());
+                wake.request_repaint();
+            }
+        });
+        if spawned.is_err() {
+            self.set_items(load());
+            return true;
+        }
+        let _ = job_sender.send(load);
+        match receiver.recv_timeout(FIRST_FRAME_WAIT) {
+            Ok(items) => {
+                self.set_items(items);
+                true
+            }
+            Err(_) => {
+                self.receiver = Some(receiver);
+                false
+            }
+        }
+    }
+
+    /// True when the items arrived.
+    fn receive(&mut self) -> bool {
+        let Some(receiver) = &self.receiver else { return false };
+        let Ok(items) = receiver.try_recv() else { return false };
+        self.receiver = None;
+        self.set_items(items);
+        true
+    }
+
+    /// Finds and decodes the icons on a background thread, so the window shows at once
+    /// and icons appear as they are ready. Again when the scale changes: icons already
+    /// shown stay until their replacements arrive, and a previous loading thread stops
+    /// at its next icon, as nobody receives them any more.
+    fn load_icons(&mut self, ctx: &egui::Context, icon_size: f32) {
+        let Some(source) = self.icon_source.clone() else { return };
+        let pixels_per_point = ctx.pixels_per_point();
+        if !self.loaded || self.icon_scale == Some(pixels_per_point) {
+            return;
+        }
+        self.icon_scale = Some(pixels_per_point);
+        // Drawn at exactly the size shown (40 px for 32 at 1.25), from the theme's
+        // icon for the next integer scale, so it is scaled down, never up.
+        let theme_scale = pixels_per_point.ceil().max(1.0) as u32;
+        let size = icon_size.round().max(1.0) as u32;
+        let pixels = ((size as f32 * pixels_per_point).round() as u32).max(1);
+        let (sender, receiver) = channel();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new().name("icons".into()).spawn(move || {
+            let paths = source(size, theme_scale);
+            for (index, path) in paths.into_iter().enumerate() {
+                let Some(image) = path.and_then(|path| icons::render(&path, pixels)) else {
+                    continue;
+                };
+                if sender.send((index, image)).is_err() {
+                    return;
+                }
+                wake.request_repaint();
+            }
+        });
+        // Without the thread there are simply no icons.
+        if spawned.is_ok() {
+            self.icon_receiver = Some(receiver);
+        }
+    }
+
+    fn receive_icons(&mut self, ctx: &egui::Context, list: usize) {
+        let Some(receiver) = &self.icon_receiver else { return };
+        while let Ok((index, image)) = receiver.try_recv() {
+            if let Some(slot) = self.icons.get_mut(index) {
+                let name = format!("icon-{list}-{index}");
+                *slot = Some(ctx.load_texture(name, image, TextureOptions::LINEAR));
+            }
+        }
+    }
+}
+
+/// What a tab shows; Tab and Shift+Tab go through them in the order they were added.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Tab {
+    /// Index into the lists.
+    List(usize),
+    Windows,
 }
 
 /// An open window and the app it belongs to.
 struct WindowRow {
     window: Window,
-    /// Index into the items.
-    item: Option<usize>,
+    /// The app's list and item.
+    app: Option<(usize, usize)>,
 }
 
 /// The open windows, ready to rank.
@@ -76,13 +280,20 @@ struct WindowList {
     weights: Vec<f64>,
 }
 
-/// What the user picked: an item, or one of its actions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// What the user picked from a list.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Choice {
-    /// Index into the items.
-    pub item: usize,
+    /// Index of the list, in the order the lists were added.
+    pub list: usize,
+    /// Index into the list's items; `None` for the query itself (see
+    /// [`List::taking_query`]).
+    pub item: Option<usize>,
     /// Index into the item's actions.
     pub action: Option<usize>,
+    /// The text in the search field.
+    pub query: String,
+    /// Picked with Shift+Enter: in a terminal, say, or the query as typed.
+    pub alternate: bool,
 }
 
 /// The actions of one item, listed instead of the items.
@@ -101,39 +312,32 @@ fn field_id() -> egui::Id {
 }
 
 pub struct Launcher {
-    /// Started in `setup`, when there is a context to wake when the items are read.
-    loader: Option<Loader>,
-    item_receiver: Option<Receiver<Vec<Item>>>,
-    /// The items are there (perhaps none); until then the list says it is loading.
-    loaded: bool,
-    /// Enter was pressed before the items were read: launch the best match once they are.
-    launch_when_loaded: bool,
-    items: Vec<Item>,
-    /// The items' haystacks and weights, kept apart so ranking needs no copies.
-    haystacks: Vec<Haystack>,
-    weights: Vec<f64>,
+    lists: Vec<List>,
+    /// The tabs in the order they were added; the window tab shows only once the
+    /// compositor lists windows.
+    tabs: Vec<Tab>,
+    tab: Tab,
+    /// Enter (with Shift: true) was pressed before the list's items were read: pick the
+    /// best match once they are.
+    pick_when_loaded: Option<bool>,
     query: String,
-    mode: Mode,
     /// Set while the actions of an item are listed.
     actions_of: Option<ActionList>,
     /// The open windows; `None` when the compositor does not list them.
     windows: Option<WindowList>,
-    /// Lowercase app id → index into the items.
-    items_by_app_id: HashMap<String, usize>,
-    /// Indexes into `items` (or into the listed actions), best first.
+    /// Lowercase app id → list and item, for the windows' names and icons.
+    apps_by_id: HashMap<String, (usize, usize)>,
+    /// Indexes into the items (or the listed actions, or the windows), best first.
     results: Vec<usize>,
     /// Row in `results`.
     selected: usize,
+    /// The item (an index into the list) a first Enter was pressed on, when it asks for
+    /// a second one.
+    armed: Option<usize>,
     scroll_to_selected: bool,
     /// How far the list is scrolled, for tests.
     scroll_offset: f32,
     chosen: Option<Choice>,
-    icon_source: Option<IconSource>,
-    /// The pixels per point the icons were (or are being) drawn for.
-    icon_scale: Option<f32>,
-    /// Decoded icons arriving from the loading thread.
-    icon_receiver: Option<Receiver<(usize, egui::ColorImage)>>,
-    icons: Vec<Option<TextureHandle>>,
     style: Style,
     fallback_font: Option<FontFace>,
 }
@@ -187,108 +391,50 @@ impl Default for Style {
     }
 }
 
+impl Default for Launcher {
+    fn default() -> Launcher {
+        Launcher::new()
+    }
+}
+
 impl Launcher {
-    pub fn new(items: Vec<Item>) -> Launcher {
-        let mut launcher = Launcher::empty();
-        launcher.set_items(items);
-        launcher
-    }
-
-    /// A launcher whose items `load` reads on a background thread. The window shows at
-    /// once; what is typed meanwhile filters the items when they arrive, and Enter
-    /// pressed meanwhile launches the best match then.
-    pub fn loading(load: impl FnOnce() -> Vec<Item> + Send + 'static) -> Launcher {
-        Launcher { loader: Some(Box::new(load)), ..Launcher::empty() }
-    }
-
-    fn empty() -> Launcher {
+    /// A launcher with no tabs yet: add them with [`Launcher::list`] and
+    /// [`Launcher::windows`]. The first one shows first.
+    pub fn new() -> Launcher {
         Launcher {
-            loader: None,
-            item_receiver: None,
-            loaded: false,
-            launch_when_loaded: false,
-            items: Vec::new(),
-            haystacks: Vec::new(),
-            weights: Vec::new(),
+            lists: Vec::new(),
+            tabs: Vec::new(),
+            tab: Tab::List(0),
+            pick_when_loaded: None,
             query: String::new(),
-            mode: Mode::Apps,
             actions_of: None,
             windows: None,
-            items_by_app_id: HashMap::new(),
+            apps_by_id: HashMap::new(),
             results: Vec::new(),
             selected: 0,
+            armed: None,
             scroll_to_selected: false,
             scroll_offset: 0.0,
             chosen: None,
-            icon_source: None,
-            icon_scale: None,
-            icon_receiver: None,
-            icons: Vec::new(),
             style: Style::default(),
             fallback_font: None,
         }
     }
 
-    fn set_items(&mut self, items: Vec<Item>) {
-        self.icons = vec![None; items.len()];
-        self.haystacks = items.iter().map(|item| item.haystack.clone()).collect();
-        self.weights = items.iter().map(|item| item.weight).collect();
-        self.items_by_app_id.clear();
-        for (index, item) in items.iter().enumerate() {
-            for app_id in &item.app_ids {
-                self.items_by_app_id.entry(app_id.to_lowercase()).or_insert(index);
-            }
-        }
-        self.items = items;
-        self.loaded = true;
-        // Windows listed before the apps were read get their apps now.
-        if let Some(list) = self.windows.take() {
-            self.windows = Some(self.window_list(list.rows.into_iter().map(|row| row.window)));
-        }
-        self.refilter();
+    /// Adds a tab with `list`.
+    pub fn list(mut self, list: List) -> Launcher {
+        self.tabs.push(Tab::List(self.lists.len()));
+        self.lists.push(list);
+        self.tab = self.tabs[0];
+        self.items_changed();
+        self
     }
 
-    fn window_list(&self, windows: impl IntoIterator<Item = Window>) -> WindowList {
-        let mut list = WindowList::default();
-        for window in windows {
-            let item = self.items_by_app_id.get(&window.app_id.to_lowercase()).copied();
-            // The app's name finds its windows too: "files" finds a Nautilus window.
-            let app_name = item.map(|item| self.items[item].title.as_str());
-            let others = app_name.into_iter().chain([window.app_id.as_str()]);
-            list.haystacks.push(Haystack::new(&window.title, others));
-            list.weights.push(0.0);
-            list.rows.push(WindowRow { window, item });
-        }
-        list
-    }
-
-    fn start_loading_items(&mut self, ctx: &egui::Context, load: Loader) {
-        let (sender, receiver) = channel();
-        // The loader is handed over only once the thread runs, so it is still here to
-        // be run in place if there is no thread.
-        let (job_sender, job) = channel::<Loader>();
-        let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new().name("apps".into()).spawn(move || {
-            if let Ok(load) = job.recv() {
-                let _ = sender.send(load());
-                ctx.request_repaint();
-            }
-        });
-        match spawned {
-            Ok(_) => {
-                let _ = job_sender.send(load);
-                self.item_receiver = Some(receiver);
-            }
-            Err(_) => self.set_items(load()),
-        }
-    }
-
-    fn receive_items(&mut self) {
-        let Some(receiver) = &self.item_receiver else { return };
-        if let Ok(items) = receiver.try_recv() {
-            self.item_receiver = None;
-            self.set_items(items);
-        }
+    /// Adds the tab of open windows, shown when the compositor lists them.
+    pub fn windows(mut self) -> Launcher {
+        self.tabs.push(Tab::Windows);
+        self.tab = self.tabs[0];
+        self
     }
 
     /// The font for characters the built-in fonts lack; `fc-match` finds one when
@@ -303,118 +449,158 @@ impl Launcher {
         self
     }
 
-    /// Shows icons, found by `source` once the window knows its scale.
-    pub fn with_icons(
-        mut self,
-        source: impl Fn(u32, u32) -> Vec<Option<PathBuf>> + Send + Sync + 'static,
-    ) -> Launcher {
-        self.icon_source = Some(Arc::new(source));
-        self
-    }
-
-    /// Finds and decodes the icons on a background thread, so the window shows at once
-    /// and icons appear as they are ready.
-    /// Icons already shown stay until their replacements arrive. A previous loading
-    /// thread stops at its next icon, as nobody receives them any more.
-    fn start_loading_icons(&mut self, ctx: &egui::Context, source: IconSource) {
-        let pixels_per_point = ctx.pixels_per_point();
-        self.icon_scale = Some(pixels_per_point);
-        // Drawn at exactly the size shown (40 px for 32 at 1.25), from the theme's
-        // icon for the next integer scale, so it is scaled down, never up.
-        let theme_scale = pixels_per_point.ceil().max(1.0) as u32;
-        let size = self.style.icon_size.round().max(1.0) as u32;
-        let pixels = ((size as f32 * pixels_per_point).round() as u32).max(1);
-        let (sender, receiver) = channel();
-        let ctx = ctx.clone();
-        let spawned = std::thread::Builder::new().name("icons".into()).spawn(move || {
-            let paths = source(size, theme_scale);
-            for (index, path) in paths.into_iter().enumerate() {
-                let Some(image) = path.and_then(|path| icons::render(&path, pixels)) else {
-                    continue;
-                };
-                if sender.send((index, image)).is_err() {
-                    return;
-                }
-                ctx.request_repaint();
-            }
-        });
-        // Without the thread there are simply no icons.
-        if spawned.is_ok() {
-            self.icon_receiver = Some(receiver);
-        }
-    }
-
-    fn receive_icons(&mut self, ctx: &egui::Context) {
-        let Some(receiver) = &self.icon_receiver else { return };
-        while let Ok((index, image)) = receiver.try_recv() {
-            if let Some(slot) = self.icons.get_mut(index) {
-                *slot =
-                    Some(ctx.load_texture(format!("icon-{index}"), image, TextureOptions::LINEAR));
-            }
-        }
-    }
-
     /// What the user picked, once the view has exited.
-    pub fn chosen(&self) -> Option<Choice> {
-        self.chosen
+    pub fn chosen(&self) -> Option<&Choice> {
+        self.chosen.as_ref()
+    }
+
+    /// The list the current tab shows, if it shows one.
+    fn current(&self) -> Option<(usize, &List)> {
+        match self.tab {
+            Tab::List(index) => self.lists.get(index).map(|list| (index, list)),
+            Tab::Windows => None,
+        }
+    }
+
+    /// After a list got its items: the windows find their apps, the results are redone.
+    fn items_changed(&mut self) {
+        self.apps_by_id.clear();
+        for (list_index, list) in self.lists.iter().enumerate() {
+            for (index, item) in list.items.iter().enumerate() {
+                for app_id in &item.app_ids {
+                    self.apps_by_id.entry(app_id.to_lowercase()).or_insert((list_index, index));
+                }
+            }
+        }
+        if let Some(windows) = self.windows.take() {
+            self.windows = Some(self.window_list(windows.rows.into_iter().map(|row| row.window)));
+        }
+        self.refilter();
+    }
+
+    fn window_list(&self, windows: impl IntoIterator<Item = Window>) -> WindowList {
+        let mut list = WindowList::default();
+        for window in windows {
+            let app = self.apps_by_id.get(&window.app_id.to_lowercase()).copied();
+            // The app's name finds its windows too: "files" finds a Nautilus window.
+            let app_name = app.map(|(list, item)| self.lists[list].items[item].title.as_str());
+            let others = app_name.into_iter().chain([window.app_id.as_str()]);
+            list.haystacks.push(Haystack::new(&window.title, others));
+            list.weights.push(0.0);
+            list.rows.push(WindowRow { window, app });
+        }
+        list
+    }
+
+    /// The query the current list is matched against.
+    fn match_query(&self) -> &str {
+        match self.current() {
+            Some((_, list)) if list.match_first_word && self.actions_of.is_none() => {
+                self.query.split_whitespace().next().unwrap_or("")
+            }
+            _ => &self.query,
+        }
     }
 
     fn refilter(&mut self) {
-        self.results = match (self.mode, &self.actions_of, &self.windows) {
-            (Mode::Windows, _, Some(list)) => rank(&self.query, &list.haystacks, &list.weights),
-            (Mode::Windows, _, None) => Vec::new(),
-            (Mode::Apps, Some(list), _) => rank(&self.query, &list.haystacks, &list.weights),
-            (Mode::Apps, None, _) => rank(&self.query, &self.haystacks, &self.weights),
+        let query = self.match_query();
+        self.results = match (self.tab, &self.actions_of) {
+            (Tab::Windows, _) => match &self.windows {
+                Some(list) => rank(query, &list.haystacks, &list.weights),
+                None => Vec::new(),
+            },
+            (Tab::List(_), Some(actions)) => rank(query, &actions.haystacks, &actions.weights),
+            (Tab::List(index), None) => match self.lists.get(index) {
+                Some(list) => rank(query, &list.haystacks, &list.weights),
+                None => Vec::new(),
+            },
         };
         self.selected = 0;
+        self.armed = None;
         self.scroll_to_selected = true;
     }
 
-    /// The modes there is something to show in.
-    fn modes(&self) -> &'static [Mode] {
-        if self.windows.is_some() { &[Mode::Apps, Mode::Windows] } else { &[Mode::Apps] }
+    /// The tabs there is something to show in.
+    fn visible_tabs(&self) -> Vec<Tab> {
+        let windows = self.windows.is_some();
+        self.tabs.iter().copied().filter(|&tab| tab != Tab::Windows || windows).collect()
     }
 
-    /// The next mode (or the previous one), keeping the query.
-    fn switch_mode(&mut self, ctx: &egui::Context, forward: bool) {
-        let modes = self.modes();
-        let at = modes.iter().position(|&mode| mode == self.mode).unwrap_or(0);
-        let next = if forward { at + 1 } else { at + modes.len() - 1 };
-        self.set_mode(ctx, modes[next % modes.len()]);
+    fn label(&self, tab: Tab) -> &str {
+        match tab {
+            Tab::List(index) => &self.lists[index].label,
+            Tab::Windows => "Windows",
+        }
     }
 
-    fn set_mode(&mut self, ctx: &egui::Context, mode: Mode) {
-        // The actions belong to the apps; their query is not the one to search with.
+    /// The next tab (or the previous one), keeping the query.
+    fn switch_tab(&mut self, ctx: &egui::Context, forward: bool) {
+        let tabs = self.visible_tabs();
+        if tabs.is_empty() {
+            return;
+        }
+        let at = tabs.iter().position(|&tab| tab == self.tab).unwrap_or(0);
+        let next = if forward { at + 1 } else { at + tabs.len() - 1 };
+        self.set_tab(ctx, tabs[next % tabs.len()]);
+    }
+
+    fn set_tab(&mut self, ctx: &egui::Context, tab: Tab) {
+        // The actions belong to their list; their query is not the one to search with.
         self.close_actions(ctx);
-        if mode != self.mode {
-            self.mode = mode;
+        if tab != self.tab {
+            self.tab = tab;
+            self.pick_when_loaded = None;
+            if let Tab::List(index) = tab {
+                self.lists[index].start_loading(ctx);
+            }
             self.refilter();
             self.cursor_to_end(ctx);
         }
     }
 
-    /// The window in `row`, in the window mode.
+    /// The window in `row`, in the window tab.
     fn window_at(&self, row: usize) -> Option<WindowId> {
-        let list = self.windows.as_ref().filter(|_| self.mode == Mode::Windows)?;
+        let list = self.windows.as_ref().filter(|_| self.tab == Tab::Windows)?;
         Some(list.rows[*self.results.get(row)?].window.id)
     }
 
-    /// What the row stands for, in the app mode.
-    fn choice(&self, row: usize) -> Option<Choice> {
-        if self.mode != Mode::Apps {
-            return None;
+    /// What picking `row` (or the query, when the list takes it and nothing matches)
+    /// stands for, in a list tab.
+    fn choice(&self, row: usize, alternate: bool) -> Option<Choice> {
+        let (list, items) = self.current()?;
+        let (item, action) = match (self.results.get(row), &self.actions_of) {
+            (Some(&index), Some(actions)) => (Some(actions.item), Some(index)),
+            (Some(&index), None) => (Some(index), None),
+            (None, _) if items.takes_query && !self.query.trim().is_empty() => (None, None),
+            (None, _) => return None,
+        };
+        Some(Choice { list, item, action, query: self.query.clone(), alternate })
+    }
+
+    /// Picks `row`, or arms it when it asks for a second Enter first.
+    fn pick(&mut self, row: usize, alternate: bool) -> Flow {
+        if let Some(window) = self.window_at(row) {
+            return Flow::Activate(window);
         }
-        let &index = self.results.get(row)?;
-        Some(match &self.actions_of {
-            Some(list) => Choice { item: list.item, action: Some(index) },
-            None => Choice { item: index, action: None },
-        })
+        let Some(choice) = self.choice(row, alternate) else { return Flow::Continue };
+        let asks = choice.action.is_none()
+            && choice
+                .item
+                .and_then(|item| self.current()?.1.items[item].confirm.as_ref())
+                .is_some();
+        if asks && self.armed != choice.item {
+            self.selected = row;
+            self.armed = choice.item;
+            return Flow::Continue;
+        }
+        self.chosen = Some(choice);
+        Flow::Launch
     }
 
     fn has_actions(&self, row: usize) -> bool {
-        self.mode == Mode::Apps
-            && self.actions_of.is_none()
-            && self.results.get(row).is_some_and(|&index| !self.items[index].actions.is_empty())
+        let Some((_, list)) = self.current() else { return false };
+        self.actions_of.is_none()
+            && self.results.get(row).is_some_and(|&index| !list.items[index].actions.is_empty())
     }
 
     /// Lists the actions of the item in `row`, with a new query.
@@ -422,9 +608,10 @@ impl Launcher {
         if !self.has_actions(row) {
             return;
         }
+        let Some((_, list)) = self.current() else { return };
         let item = self.results[row];
         let haystacks: Vec<Haystack> =
-            self.items[item].actions.iter().map(|action| Haystack::new(action, [])).collect();
+            list.items[item].actions.iter().map(|action| Haystack::new(action, [])).collect();
         let weights = vec![0.0; haystacks.len()];
         let query = std::mem::take(&mut self.query);
         self.actions_of = Some(ActionList { item, haystacks, weights, query, selected: row });
@@ -467,17 +654,81 @@ impl Launcher {
         }
         let last = self.results.len() as isize - 1;
         self.selected = (self.selected as isize + by).clamp(0, last) as usize;
+        self.armed = None;
         self.scroll_to_selected = true;
+    }
+
+    /// The title, detail and icon of the row showing `index` of the current tab.
+    fn row_content(&self, index: usize) -> (&str, Option<&str>, Option<&TextureHandle>) {
+        match (self.tab, &self.actions_of) {
+            (Tab::Windows, _) => {
+                let Some(windows) = &self.windows else { return ("", None, None) };
+                let row = &windows.rows[index];
+                let app = row.app.map(|(list, item)| (&self.lists[list], item));
+                let app_name = app.map(|(list, item)| list.items[item].title.as_str());
+                let app_name = app_name.unwrap_or(row.window.app_id.as_str());
+                let icon = app.and_then(|(list, item)| list.icons[item].as_ref());
+                // The app's name under the title, unless the title says no more than that.
+                match row.window.title.as_str() {
+                    "" => (app_name, None, icon),
+                    title if title == app_name => (title, None, icon),
+                    title => (title, Some(app_name), icon),
+                }
+            }
+            (Tab::List(list), Some(actions)) => {
+                let list = &self.lists[list];
+                (&list.items[actions.item].actions[index], None, list.icons[actions.item].as_ref())
+            }
+            (Tab::List(list), None) => {
+                let list = &self.lists[list];
+                let item = &list.items[index];
+                let detail = match &item.confirm {
+                    Some(confirm) if self.armed == Some(index) => Some(confirm.as_str()),
+                    _ => item.detail.as_deref(),
+                };
+                (&item.title, detail, list.icons[index].as_ref())
+            }
+        }
+    }
+
+    /// What the list says when it shows no rows.
+    fn empty_message(&self) -> &str {
+        match (self.tab, &self.actions_of) {
+            (Tab::Windows, _) if self.windows.as_ref().is_none_or(|w| w.rows.is_empty()) => {
+                "No open windows"
+            }
+            (Tab::Windows, _) => "No matching windows",
+            (Tab::List(_), Some(_)) => "No matching actions",
+            (Tab::List(index), None) => match self.lists.get(index) {
+                Some(list) if !list.loaded => &list.loading_text,
+                Some(list) if list.takes_query && !self.query.trim().is_empty() => {
+                    "Enter takes the text as it is"
+                }
+                Some(list) => &list.no_match_text,
+                None => "",
+            },
+        }
+    }
+
+    fn hint(&self) -> &str {
+        match (self.tab, &self.actions_of) {
+            (Tab::Windows, _) => "Search windows",
+            (Tab::List(_), Some(_)) => "Search actions",
+            (Tab::List(index), None) => self.lists.get(index).map_or("", |list| &list.hint),
+        }
     }
 }
 
 impl View for Launcher {
     fn set_windows(&mut self, windows: Vec<Window>) {
+        if !self.tabs.contains(&Tab::Windows) {
+            return;
+        }
         // Titles change all the time (a terminal's, say); the selection stays on its
         // window rather than jumping back to the top.
         let selected = self.window_at(self.selected);
         self.windows = Some(self.window_list(windows));
-        if self.mode == Mode::Windows {
+        if self.tab == Tab::Windows {
             self.refilter();
             if let Some(row) = selected
                 .and_then(|id| (0..self.results.len()).find(|&row| self.window_at(row) == Some(id)))
@@ -494,66 +745,65 @@ impl View for Launcher {
             options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
         });
         ctx.add_font_provider(Arc::new(FallbackFonts::new(self.fallback_font.clone())));
-        if let Some(load) = self.loader.take() {
-            self.start_loading_items(ctx, load);
-            if let Some(receiver) = &self.item_receiver
-                && let Ok(items) = receiver.recv_timeout(FIRST_FRAME_WAIT)
-            {
-                self.item_receiver = None;
-                self.set_items(items);
-            }
+        if let Tab::List(index) = self.tab
+            && let Some(list) = self.lists.get_mut(index)
+            && list.start_loading(ctx)
+        {
+            self.items_changed();
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
         let style = self.style;
-        self.receive_items();
-        if self.loaded
-            && std::mem::take(&mut self.launch_when_loaded)
-            && let Some(choice) = self.choice(0)
-        {
-            self.chosen = Some(choice);
-            return Flow::Launch;
-        }
-        if let Some(source) = self.icon_source.clone()
-            && self.loaded
-            && self.icon_scale != Some(ui.ctx().pixels_per_point())
-        {
-            self.start_loading_icons(ui.ctx(), source);
-        }
-        self.receive_icons(ui.ctx());
-        let page = ((ui.available_height() / style.row_height) as isize - 2).max(1);
         let ctx = ui.ctx().clone();
+        let mut arrived = false;
+        for (index, list) in self.lists.iter_mut().enumerate() {
+            arrived |= list.receive();
+            list.load_icons(&ctx, style.icon_size);
+            list.receive_icons(&ctx, index);
+        }
+        if arrived {
+            self.items_changed();
+        }
+        if self.current().is_some_and(|(_, list)| list.loaded)
+            && let Some(alternate) = self.pick_when_loaded.take()
+        {
+            let flow = self.pick(0, alternate);
+            if flow != Flow::Continue {
+                return flow;
+            }
+        }
+        let page = ((ui.available_height() / style.row_height) as isize - 2).max(1);
         let (at_start, at_end) = self.cursor_at_edges(&ctx);
         let in_actions = self.actions_of.is_some();
-        let in_apps = self.mode == Mode::Apps;
         let query_empty = self.query.is_empty();
-        let (previous_mode, next_mode, back, into) = ui.input_mut(|input| {
+        let (previous_tab, next_tab, back, into) = ui.input_mut(|input| {
             // Shift+Tab first: a plain Tab pattern matches it too. Both are taken even
             // when they do nothing, so the field keeps the focus.
-            let previous_mode = input.consume_key(Modifiers::SHIFT, Key::Tab);
-            let next_mode = input.consume_key(Modifiers::NONE, Key::Tab);
+            let previous_tab = input.consume_key(Modifiers::SHIFT, Key::Tab);
+            let next_tab = input.consume_key(Modifiers::NONE, Key::Tab);
             let back = in_actions
                 && (input.consume_key(Modifiers::NONE, Key::Escape)
                     || (at_start && input.consume_key(Modifiers::NONE, Key::ArrowLeft))
                     || (query_empty && input.consume_key(Modifiers::NONE, Key::Backspace)));
-            let into = in_apps
-                && !in_actions
+            let into = !in_actions
                 && at_end
                 && !input.modifiers.shift
                 && input.consume_key(Modifiers::NONE, Key::ArrowRight);
-            (previous_mode, next_mode, back, into)
+            (previous_tab, next_tab, back, into)
         });
-        if previous_mode || next_mode {
-            self.switch_mode(&ctx, next_mode);
+        if previous_tab || next_tab {
+            self.switch_tab(&ctx, next_tab);
         } else if back {
             self.close_actions(&ctx);
         } else if into {
             self.open_actions(&ctx, self.selected);
         }
-        let (escape, enter, up, down, page_up, page_down) = ui.input_mut(|input| {
+        let (escape, shift_enter, enter, up, down, page_up, page_down) = ui.input_mut(|input| {
             (
                 input.consume_key(Modifiers::NONE, Key::Escape),
+                // Before Enter: a plain Enter pattern matches Shift+Enter too.
+                input.consume_key(Modifiers::SHIFT, Key::Enter),
                 input.consume_key(Modifiers::NONE, Key::Enter),
                 input.consume_key(Modifiers::NONE, Key::ArrowUp)
                     || input.consume_key(Modifiers::CTRL, Key::P),
@@ -566,13 +816,15 @@ impl View for Launcher {
         if escape {
             return Flow::Exit;
         }
-        if enter && let Some(window) = self.window_at(self.selected) {
-            return Flow::Activate(window);
-        } else if enter && in_apps && !self.loaded {
-            self.launch_when_loaded = true;
-        } else if enter && let Some(choice) = self.choice(self.selected) {
-            self.chosen = Some(choice);
-            return Flow::Launch;
+        if enter || shift_enter {
+            if self.current().is_some_and(|(_, list)| !list.loaded) {
+                self.pick_when_loaded = Some(shift_enter);
+            } else {
+                let flow = self.pick(self.selected, shift_enter);
+                if flow != Flow::Continue {
+                    return flow;
+                }
+            }
         }
         match (up, down, page_up, page_down) {
             (true, ..) => self.move_selection(-1),
@@ -582,11 +834,11 @@ impl View for Launcher {
             _ => {}
         }
 
-        // Rows clicked this frame: to launch, or to list the actions of.
+        // Rows clicked this frame: to pick, or to list the actions of.
         let mut clicked = None;
         let mut actions_clicked = None;
         let mut back_clicked = false;
-        let mut mode_clicked = None;
+        let mut tab_clicked = None;
         egui::Frame::new()
             .fill(style.background)
             .stroke(Stroke::new(1.0, style.border))
@@ -594,15 +846,11 @@ impl View for Launcher {
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                let hint = match (self.mode, self.actions_of.is_some()) {
-                    (Mode::Windows, _) => "Search windows",
-                    (Mode::Apps, true) => "Search actions",
-                    (Mode::Apps, false) => "Search applications",
-                };
+                let hint = self.hint().to_string();
                 let field = ui.add(
                     TextEdit::singleline(&mut self.query)
                         .id(field_id())
-                        // Tab switches modes; it must not move the focus off the field
+                        // Tab switches tabs; it must not move the focus off the field
                         // (egui does that before the view sees the key).
                         .lock_focus(true)
                         // The hint is laid out on its own and ignores `font`, so it
@@ -621,28 +869,28 @@ impl View for Launcher {
                     self.refilter();
                 }
                 ui.add_space(8.0);
-                if self.modes().len() > 1 {
+                let tabs = self.visible_tabs();
+                if tabs.len() > 1 {
                     ui.horizontal(|ui| {
-                        for &mode in self.modes() {
-                            let mut label = RichText::new(format!(" {} ", mode.label()))
+                        for tab in tabs {
+                            let mut label = RichText::new(format!(" {} ", self.label(tab)))
                                 .font(FontId::monospace(style.title_size));
-                            label = if mode == self.mode {
+                            label = if tab == self.tab {
                                 label.color(style.text).background_color(style.selected)
                             } else {
                                 label.color(style.dim_text)
                             };
-                            let tab = ui.add(egui::Label::new(label).sense(CLICK_ONLY));
-                            if tab.clicked() {
-                                mode_clicked = Some(mode);
+                            if ui.add(egui::Label::new(label).sense(CLICK_ONLY)).clicked() {
+                                tab_clicked = Some(tab);
                             }
                         }
                     });
                     ui.add_space(8.0);
                 }
-                if let Some(list) = &self.actions_of {
+                if let (Some(actions), Some((_, list))) = (&self.actions_of, self.current()) {
                     let back = ui.add(
                         egui::Label::new(
-                            RichText::new(format!("‹ {}", self.items[list.item].title))
+                            RichText::new(format!("‹ {}", list.items[actions.item].title))
                                 .font(FontId::monospace(style.title_size))
                                 .color(style.dim_text),
                         )
@@ -652,18 +900,10 @@ impl View for Launcher {
                     ui.add_space(4.0);
                 }
                 if self.results.is_empty() {
-                    let no_windows = self.windows.as_ref().is_none_or(|list| list.rows.is_empty());
-                    let message = match (self.mode, self.loaded, self.actions_of.is_some()) {
-                        (Mode::Windows, ..) if no_windows => "No open windows",
-                        (Mode::Windows, ..) => "No matching windows",
-                        (Mode::Apps, false, _) => "Loading applications…",
-                        (Mode::Apps, true, false) => "No matching applications",
-                        (Mode::Apps, true, true) => "No matching actions",
-                    };
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new(message)
+                            RichText::new(self.empty_message())
                                 .font(FontId::monospace(style.title_size))
                                 .color(style.dim_text),
                         )
@@ -672,42 +912,11 @@ impl View for Launcher {
                 }
                 // Each list keeps its own scroll position, so the apps are where they
                 // were when the actions are left, not scrolled down to again.
-                let list = (self.mode, self.actions_of.as_ref().map(|list| list.item));
+                let list = (self.tab, self.actions_of.as_ref().map(|list| list.item));
                 let scrolled =
                     egui::ScrollArea::vertical().id_salt(list).auto_shrink(false).show(ui, |ui| {
                         for (row, &index) in self.results.iter().enumerate() {
-                            let (title, detail, icon): (&str, Option<&str>, _) =
-                                match (&self.windows, &self.actions_of) {
-                                    (Some(windows), _) if self.mode == Mode::Windows => {
-                                        let row = &windows.rows[index];
-                                        let app = row.item.map(|item| &self.items[item]);
-                                        let app_name = app.map(|app| app.title.as_str());
-                                        let app_name =
-                                            app_name.unwrap_or(row.window.app_id.as_str());
-                                        let icon =
-                                            row.item.and_then(|item| self.icons[item].as_ref());
-                                        // The app's name under the title, unless the
-                                        // title says no more than that.
-                                        match row.window.title.as_str() {
-                                            "" => (app_name, None, icon),
-                                            title if title == app_name => (title, None, icon),
-                                            title => (title, Some(app_name), icon),
-                                        }
-                                    }
-                                    (_, Some(list)) => (
-                                        &self.items[list.item].actions[index],
-                                        None,
-                                        self.icons[list.item].as_ref(),
-                                    ),
-                                    _ => {
-                                        let item = &self.items[index];
-                                        (
-                                            &item.title,
-                                            item.detail.as_deref(),
-                                            self.icons[index].as_ref(),
-                                        )
-                                    }
-                                };
+                            let (title, detail, icon) = self.row_content(index);
                             let (rect, response) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), style.row_height),
                                 CLICK_ONLY,
@@ -798,18 +1007,15 @@ impl View for Launcher {
                 self.scroll_offset = scrolled.state.clamped_offset().y;
                 self.scroll_to_selected = false;
             });
-        if let Some(mode) = mode_clicked {
-            self.set_mode(&ctx, mode);
+        if let Some(tab) = tab_clicked {
+            self.set_tab(&ctx, tab);
         } else if back_clicked {
             self.close_actions(&ctx);
-        } else if let Some(window) = clicked.and_then(|row| self.window_at(row)) {
-            return Flow::Activate(window);
         } else if let Some(row) = actions_clicked {
             self.selected = row;
             self.open_actions(&ctx, row);
-        } else if let Some(choice) = clicked.and_then(|row| self.choice(row)) {
-            self.chosen = Some(choice);
-            return Flow::Launch;
+        } else if let Some(row) = clicked {
+            return self.pick(row, false);
         }
         Flow::Continue
     }
@@ -854,7 +1060,23 @@ mod tests {
             weight: 0.0,
             actions: Vec::new(),
             app_ids: Vec::new(),
+            confirm: None,
         }
+    }
+
+    fn apps(items: Vec<Item>) -> Launcher {
+        Launcher::new().list(List::new("Apps", items)).windows()
+    }
+
+    fn loading_apps(load: impl FnOnce() -> Vec<Item> + Send + 'static) -> Launcher {
+        Launcher::new().list(List::loading("Apps", load)).windows()
+    }
+
+    /// The item and action picked from the first list.
+    fn picked(launcher: &Launcher) -> Option<(usize, Option<usize>)> {
+        let choice = launcher.chosen()?;
+        assert_eq!(choice.list, 0);
+        Some((choice.item?, choice.action))
     }
 
     fn with_actions(title: &str, actions: &[&str]) -> Item {
@@ -880,10 +1102,7 @@ mod tests {
     }
 
     fn browser() -> Launcher {
-        Launcher::new(vec![
-            app("Files"),
-            with_actions("Firefox", &["New Window", "New Private Window"]),
-        ])
+        apps(vec![app("Files"), with_actions("Firefox", &["New Window", "New Private Window"])])
     }
 
     #[test]
@@ -894,7 +1113,7 @@ mod tests {
             vec![text("fire"), key(Key::ArrowRight), text("priv"), key(Key::Enter)],
         );
         assert_eq!(flow, Flow::Launch);
-        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: Some(1) }));
+        assert_eq!(picked(&launcher), Some((1, Some(1))));
     }
 
     #[test]
@@ -903,7 +1122,7 @@ mod tests {
         let (_, flow) =
             press(&mut launcher, vec![text("fire"), key(Key::ArrowRight), key(Key::Enter)]);
         assert_eq!(flow, Flow::Launch);
-        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: Some(0) }));
+        assert_eq!(picked(&launcher), Some((1, Some(0))));
     }
 
     #[test]
@@ -932,7 +1151,7 @@ mod tests {
             ],
         );
         assert_eq!(flow, Flow::Launch);
-        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+        assert_eq!(picked(&launcher), Some((1, None)));
     }
 
     #[test]
@@ -953,7 +1172,7 @@ mod tests {
         let (_, flow) =
             press(&mut launcher, vec![text("files"), key(Key::ArrowRight), key(Key::Enter)]);
         assert_eq!(flow, Flow::Launch);
-        assert_eq!(launcher.chosen(), Some(Choice { item: 0, action: None }));
+        assert_eq!(picked(&launcher), Some((0, None)));
     }
 
     fn key(key: Key) -> egui::Event {
@@ -971,7 +1190,7 @@ mod tests {
     /// Files (Nautilus) with a window open, and a terminal window of no known app.
     fn desktop() -> Launcher {
         let files = Item { app_ids: vec!["org.gnome.Nautilus".into()], ..app("Files") };
-        let mut launcher = Launcher::new(vec![files, app("Firefox")]);
+        let mut launcher = apps(vec![files, app("Firefox")]);
         launcher.set_windows(vec![
             window(7, "~/src", "foot"),
             window(9, "Downloads", "org.gnome.nautilus"),
@@ -1008,7 +1227,7 @@ mod tests {
             let (_, flow) =
                 press(&mut launcher, vec![text("fire"), key(Key::Tab), back, key(Key::Enter)]);
             assert_eq!(flow, Flow::Launch);
-            assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+            assert_eq!(picked(&launcher), Some((1, None)));
         }
     }
 
@@ -1029,7 +1248,7 @@ mod tests {
         let mut launcher = browser();
         let (_, flow) = press(&mut launcher, vec![text("fire"), key(Key::Tab), key(Key::Enter)]);
         assert_eq!(flow, Flow::Launch);
-        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+        assert_eq!(picked(&launcher), Some((1, None)));
     }
 
     /// Tab or an arrow as the very first key came before the field had its focus lock,
@@ -1041,8 +1260,113 @@ mod tests {
             let (_, flow) = press(&mut launcher, vec![key(first), text("fire"), key(Key::Enter)]);
             assert_eq!(launcher.query, "fire", "after {first:?}");
             assert_eq!(flow, Flow::Launch);
-            assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+            assert_eq!(picked(&launcher), Some((1, None)));
         }
+    }
+
+    fn commands(names: &[&str]) -> List {
+        List::new("Commands", names.iter().map(|name| Item::new(name)).collect())
+            .matching_first_word()
+            .taking_query()
+    }
+
+    #[test]
+    fn tab_goes_through_the_tabs_in_the_order_they_were_added() {
+        let mut launcher = Launcher::new()
+            .list(List::new("Apps", vec![app("Files")]))
+            .windows()
+            .list(commands(&["ls"]));
+        launcher.set_windows(vec![window(7, "~/src", "foot")]);
+        let ctx = egui::Context::default();
+        launcher.setup(&ctx);
+        let mut seen = Vec::new();
+        for frame in 0..4 {
+            seen.push(launcher.tab);
+            run_frame(&ctx, &mut launcher, frame as f64 * 0.1, vec![key(Key::Tab)]);
+        }
+        assert_eq!(seen, [Tab::List(0), Tab::Windows, Tab::List(1), Tab::List(0)]);
+    }
+
+    #[test]
+    fn a_list_is_read_only_when_it_is_first_shown() {
+        let (read, was_read) = channel::<()>();
+        let mut launcher = Launcher::new().list(List::new("Apps", vec![app("Files")])).list(
+            List::loading("Commands", move || {
+                let _ = read.send(());
+                vec![Item::new("ls")]
+            }),
+        );
+        let (ctx, _) = press(&mut launcher, vec![text("x")]);
+        assert!(was_read.try_recv().is_err(), "read before it was shown");
+        run_frame(&ctx, &mut launcher, 1.0, vec![key(Key::Tab)]);
+        was_read.recv_timeout(std::time::Duration::from_secs(5)).expect("read once shown");
+    }
+
+    #[test]
+    fn the_first_word_finds_the_command_and_the_query_keeps_the_arguments() {
+        let mut launcher = Launcher::new().list(commands(&["ls", "ping", "pinky"]));
+        let (_, flow) = press(&mut launcher, vec![text("ping 1.1.1.1"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        let choice = launcher.chosen().expect("picked");
+        assert_eq!((choice.item, choice.query.as_str()), (Some(1), "ping 1.1.1.1"));
+    }
+
+    #[test]
+    fn enter_with_nothing_matching_takes_the_query_where_the_list_allows() {
+        let mut launcher = Launcher::new().list(commands(&["ls"]));
+        let (_, flow) = press(&mut launcher, vec![text("/opt/tool --x"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        let choice = launcher.chosen().expect("picked");
+        assert_eq!((choice.item, choice.query.as_str()), (None, "/opt/tool --x"));
+
+        let mut launcher = browser();
+        let (_, flow) = press(&mut launcher, vec![text("zzz"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Continue, "the apps take only what they list");
+    }
+
+    #[test]
+    fn shift_enter_picks_the_other_way() {
+        let mut launcher = Launcher::new().list(commands(&["htop"]));
+        let (_, flow) =
+            press(&mut launcher, vec![text("htop"), key_with(Key::Enter, Modifiers::SHIFT)]);
+        assert_eq!(flow, Flow::Launch);
+        assert!(launcher.chosen().expect("picked").alternate);
+    }
+
+    fn power() -> Launcher {
+        let restart = Item { confirm: Some("Press Enter again".into()), ..Item::new("Restart") };
+        Launcher::new().list(List::new("Power", vec![Item::new("Lock"), restart]))
+    }
+
+    #[test]
+    fn what_asks_for_it_needs_a_second_enter() {
+        let mut launcher = power();
+        let (ctx, flow) = press(&mut launcher, vec![text("restart"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(launcher.row_content(1).1, Some("Press Enter again"));
+        assert_eq!(run_frame(&ctx, &mut launcher, 5.0, vec![key(Key::Enter)]), Flow::Launch);
+        assert_eq!(launcher.chosen().and_then(|choice| choice.item), Some(1));
+
+        let mut launcher = power();
+        let (_, flow) = press(&mut launcher, vec![key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch, "the rest needs one Enter");
+    }
+
+    #[test]
+    fn moving_away_takes_the_first_enter_back() {
+        let mut launcher = power();
+        let (_, flow) = press(
+            &mut launcher,
+            vec![
+                key(Key::ArrowDown),
+                key(Key::Enter),
+                key(Key::ArrowUp),
+                key(Key::ArrowDown),
+                key(Key::Enter),
+            ],
+        );
+        assert_eq!(flow, Flow::Continue);
+        assert_eq!(launcher.chosen(), None);
     }
 
     #[test]
@@ -1064,7 +1388,7 @@ mod tests {
     #[test]
     fn windows_listed_before_the_apps_are_read_get_their_apps() {
         let (release, released) = channel::<()>();
-        let mut launcher = Launcher::loading(move || {
+        let mut launcher = loading_apps(move || {
             let _ = released.recv();
             vec![Item { app_ids: vec!["org.gnome.Nautilus".into()], ..app("Files") }]
         });
@@ -1074,7 +1398,7 @@ mod tests {
         release.send(()).expect("the loader waits");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         let mut time = 0.0;
-        while !launcher.loaded {
+        while !launcher.lists[0].loaded {
             assert!(std::time::Instant::now() < deadline, "the apps never arrived");
             run_frame(&ctx, &mut launcher, time, Vec::new());
             std::thread::yield_now();
@@ -1089,7 +1413,7 @@ mod tests {
     #[test]
     fn keys_typed_before_the_apps_are_loaded_are_applied() {
         let (release, released) = channel::<()>();
-        let mut launcher = Launcher::loading(move || {
+        let mut launcher = loading_apps(move || {
             let _ = released.recv();
             vec![app("Files"), app("Firefox")]
         });
@@ -1109,7 +1433,7 @@ mod tests {
             std::thread::yield_now();
             time += 0.01;
         }
-        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+        assert_eq!(picked(&launcher), Some((1, None)));
     }
 
     /// Coming back from the actions, the list was scrolled from the top down to the
@@ -1118,7 +1442,7 @@ mod tests {
     fn the_app_list_is_where_it_was_after_the_actions() {
         let mut items: Vec<Item> = (0..50).map(|i| app(&format!("App {i}"))).collect();
         items[40].actions = vec!["New Window".into()];
-        let mut launcher = Launcher::new(items);
+        let mut launcher = apps(items);
         let ctx = egui::Context::default();
         launcher.setup(&ctx);
         let mut time = 0.0;
@@ -1159,9 +1483,10 @@ mod tests {
                 weight: 0.0,
                 actions: Vec::new(),
                 app_ids: Vec::new(),
+                confirm: None,
             })
             .collect();
-        let mut launcher = Launcher::new(items);
+        let mut launcher = apps(items);
         let ctx = egui::Context::default();
         launcher.setup(&ctx);
         run_frame(

@@ -16,7 +16,7 @@ use cherrypicker_launch::dbus::{self, ActivationError};
 use cherrypicker_launch::{LaunchError, Launched, Scope};
 use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
-use cherrypicker_ui::launcher::{Item, Launcher};
+use cherrypicker_ui::launcher::{Item, Launcher, List};
 
 use crate::config::Config;
 
@@ -75,7 +75,7 @@ fn main() -> ExitCode {
     let icon_env = env.clone();
     let configured_theme = config.icons.theme.clone();
     // The window shows while the apps are read on another thread.
-    let mut launcher = Launcher::loading(move || {
+    let apps = List::loading("Apps", move || {
         let index = LazyLock::force(&items_index);
         let now = unix_now();
         index
@@ -84,8 +84,8 @@ fn main() -> ExitCode {
             .map(|entry| item(entry, index.history.weight(&entry.id, now)))
             .collect()
     })
-    .with_style(config.style())
-    .with_fallback_font(config.fallback_font())
+    .with_hint("Search applications")
+    .with_messages("Loading applications…", "No matching applications")
     .with_icons(move |size, scale| {
         let theme = configured_theme
             .clone()
@@ -94,6 +94,11 @@ fn main() -> ExitCode {
         let find = |name: &Option<String>| lookup.find(name.as_deref()?, size, scale);
         LazyLock::force(&icons_index).entries.iter().map(|entry| find(&entry.icon)).collect()
     });
+    let mut launcher = Launcher::new()
+        .list(apps)
+        .windows()
+        .with_style(config.style())
+        .with_fallback_font(config.fallback_font());
     let (width, height) = config.window_size();
     let close_when_readable = instance.as_ref().map(|guard| guard.listener.as_fd());
     let exit = match cherrypicker_ui::run(&mut launcher, width, height, close_when_readable) {
@@ -111,7 +116,7 @@ fn main() -> ExitCode {
     };
     let Index { entries, history } = LazyLock::force(&index);
     let mut history = history.clone();
-    let Some(entry) = entries.get(chosen.item) else {
+    let Some(entry) = chosen.item.and_then(|item| entries.get(item)) else {
         return ExitCode::SUCCESS;
     };
     let action = chosen.action.and_then(|action| entry.actions.get(action));
@@ -197,6 +202,7 @@ fn item(entry: &DesktopEntry, weight: f64) -> Item {
             .flatten()
             .map(str::to_string)
             .collect(),
+        confirm: None,
     }
 }
 
