@@ -23,6 +23,8 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    the first app selected. Icons appear within a moment, from your icon theme. On an
    output with a fractional scale (1.25, 1.5) the panel has the same size as on one
    with scale 1, relative to other windows, and text and icons are sharp.
+   With `[ui]` `theme = "light"` in the config the panel is light with dark text, the
+   search field white; `font_size = 20` makes all the text larger.
 2. Typing filters the list; Backspace held down repeats.
 3. Typing in another layout (e.g. Russian) enters that text; Ctrl+A still selects all.
    Ctrl+V pastes text copied elsewhere (try `printf 'fire\nfox' | wl-copy`: it

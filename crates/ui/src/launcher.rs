@@ -365,6 +365,8 @@ pub struct Style {
     /// How many rows one wheel notch scrolls.
     pub rows_per_notch: f32,
     pub corner_radius: u8,
+    /// Sets egui's own colours: the search field, its cursor and selection.
+    pub theme: egui::Theme,
     pub background: Color32,
     pub border: Color32,
     pub selected: Color32,
@@ -373,9 +375,10 @@ pub struct Style {
     pub dim_text: Color32,
 }
 
-impl Default for Style {
-    fn default() -> Style {
-        Style {
+impl Style {
+    /// The default sizes with the colours of `theme`.
+    pub fn themed(theme: egui::Theme) -> Style {
+        let dark = Style {
             row_height: 48.0,
             icon_size: 32.0,
             query_size: 20.0,
@@ -383,13 +386,32 @@ impl Default for Style {
             detail_size: 13.0,
             rows_per_notch: 2.0,
             corner_radius: 14,
+            theme,
             background: Color32::from_rgb(0x1e, 0x1f, 0x24),
             border: Color32::from_rgb(0x3a, 0x3c, 0x45),
             selected: Color32::from_rgb(0x34, 0x4a, 0x7a),
             hovered: Color32::from_rgb(0x2a, 0x2c, 0x34),
             text: Color32::from_rgb(0xec, 0xee, 0xf2),
             dim_text: Color32::from_rgb(0x9a, 0x9e, 0xaa),
+        };
+        match theme {
+            egui::Theme::Dark => dark,
+            egui::Theme::Light => Style {
+                background: Color32::from_rgb(0xf4, 0xf5, 0xf7),
+                border: Color32::from_rgb(0xc4, 0xc8, 0xd0),
+                selected: Color32::from_rgb(0xc9, 0xd7, 0xf3),
+                hovered: Color32::from_rgb(0xe4, 0xe7, 0xec),
+                text: Color32::from_rgb(0x1c, 0x1e, 0x24),
+                dim_text: Color32::from_rgb(0x5d, 0x62, 0x70),
+                ..dark
+            },
         }
+    }
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style::themed(egui::Theme::Dark)
     }
 }
 
@@ -749,7 +771,7 @@ impl View for Launcher {
 
     fn setup(&mut self, ctx: &egui::Context) {
         let style = self.style;
-        ctx.set_visuals(egui::Visuals::dark());
+        ctx.set_visuals(style.theme.default_visuals());
         ctx.options_mut(|options| {
             options.input_options.line_scroll_speed = style.row_height * style.rows_per_notch;
         });

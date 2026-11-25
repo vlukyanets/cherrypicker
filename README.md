@@ -81,37 +81,35 @@ Optional, in `~/.config/cherrypicker/config.toml` (or under `$XDG_CONFIG_HOME`).
 key has a default; this file lists them all:
 
 ```toml
+[ui]
+theme = "dark"       # or "light"
+font_size = 16       # list titles; the search field and the details scale with it
+# For characters the built-in fonts lack (Chinese, Japanese, Thai, …). When unset,
+# fc-match finds one, only once such a character is on screen.
+# fallback_font = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+fallback_font_index = 0   # the face inside a .ttc collection
+# Colours replace the theme's, as "#rrggbb" or "#rrggbbaa". The dark theme's are:
+# background = "#1e1f24"
+# border = "#3a3c45"
+# selected = "#344a7a"
+# hovered = "#2a2c34"
+# text = "#eceef2"
+# dim_text = "#9a9eaa"
+# and the light theme's: background "#f4f5f7", border "#c4c8d0", selected "#c9d7f3",
+# hovered "#e4e7ec", text "#1c1e24", dim_text "#5d6270".
+
 [window]
 width = 640
 height = 440
 corner_radius = 14
-
-[text]
-query_size = 20
-title_size = 16
-detail_size = 13
 
 [list]
 row_height = 48
 icon_size = 32
 rows_per_notch = 2   # how far one mouse wheel notch scrolls
 
-[colors]             # "#rrggbb" or "#rrggbbaa"
-background = "#1e1f24"
-border = "#3a3c45"
-selected = "#344a7a"
-hovered = "#2a2c34"
-text = "#eceef2"
-dim_text = "#9a9eaa"
-
 [icons]
 # theme = "Papirus-Dark"   # detected from GTK settings when unset
-
-[fonts]
-# For characters the built-in fonts lack (Chinese, Japanese, Thai, …). When unset,
-# fc-match finds one, only once such a character is on screen.
-# fallback = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
-fallback_index = 0   # the face inside a .ttc collection
 
 [launch]
 # terminal = ["foot"]      # for Terminal=true apps; the app's command is appended

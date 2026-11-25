@@ -10,14 +10,41 @@ use serde::Deserialize;
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    pub ui: Ui,
     pub window: Window,
-    pub text: Text,
     pub list: List,
-    pub colors: Colors,
     pub icons: Icons,
-    pub fonts: Fonts,
     pub launch: Launch,
     pub power: Power,
+}
+
+/// How the launcher looks: theme, colours, fonts.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Ui {
+    pub theme: Theme,
+    /// The size of the list titles; the search field and the details scale with it.
+    pub font_size: f32,
+    /// The font for characters the built-in fonts lack (CJK, …); found with
+    /// `fc-match` when unset.
+    pub fallback_font: Option<PathBuf>,
+    /// The face inside `fallback_font` when it is a collection (`.ttc`).
+    pub fallback_font_index: u32,
+    /// Colours that replace the theme's.
+    pub background: Option<Color>,
+    pub border: Option<Color>,
+    pub selected: Option<Color>,
+    pub hovered: Option<Color>,
+    pub text: Option<Color>,
+    pub dim_text: Option<Color>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Dark,
+    Light,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -30,29 +57,10 @@ pub struct Window {
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
-pub struct Text {
-    pub query_size: f32,
-    pub title_size: f32,
-    pub detail_size: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
 pub struct List {
     pub row_height: f32,
     pub icon_size: f32,
     pub rows_per_notch: f32,
-}
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Colors {
-    pub background: Color,
-    pub border: Color,
-    pub selected: Color,
-    pub hovered: Color,
-    pub text: Color,
-    pub dim_text: Color,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -60,16 +68,6 @@ pub struct Colors {
 pub struct Icons {
     /// The icon theme; detected from GTK's settings when unset.
     pub theme: Option<String>,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
-#[serde(default, deny_unknown_fields)]
-pub struct Fonts {
-    /// The font for characters the built-in fonts lack (CJK, …); found with
-    /// `fc-match` when unset.
-    pub fallback: Option<PathBuf>,
-    /// The face inside `fallback` when it is a collection (`.ttc`).
-    pub fallback_index: u32,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
@@ -135,20 +133,26 @@ impl TryFrom<String> for Color {
     }
 }
 
-impl Default for Window {
-    fn default() -> Window {
-        Window { width: 640, height: 440, corner_radius: Style::default().corner_radius }
+impl Default for Ui {
+    fn default() -> Ui {
+        Ui {
+            theme: Theme::default(),
+            font_size: Style::default().title_size,
+            fallback_font: None,
+            fallback_font_index: 0,
+            background: None,
+            border: None,
+            selected: None,
+            hovered: None,
+            text: None,
+            dim_text: None,
+        }
     }
 }
 
-impl Default for Text {
-    fn default() -> Text {
-        let style = Style::default();
-        Text {
-            query_size: style.query_size,
-            title_size: style.title_size,
-            detail_size: style.detail_size,
-        }
+impl Default for Window {
+    fn default() -> Window {
+        Window { width: 640, height: 440, corner_radius: Style::default().corner_radius }
     }
 }
 
@@ -159,20 +163,6 @@ impl Default for List {
             row_height: style.row_height,
             icon_size: style.icon_size,
             rows_per_notch: style.rows_per_notch,
-        }
-    }
-}
-
-impl Default for Colors {
-    fn default() -> Colors {
-        let style = Style::default();
-        Colors {
-            background: Color(style.background),
-            border: Color(style.border),
-            selected: Color(style.selected),
-            hovered: Color(style.hovered),
-            text: Color(style.text),
-            dim_text: Color(style.dim_text),
         }
     }
 }
@@ -196,7 +186,7 @@ impl Config {
     }
 
     pub fn fallback_font(&self) -> Option<(PathBuf, u32)> {
-        Some((self.fonts.fallback.clone()?, self.fonts.fallback_index))
+        Some((self.ui.fallback_font.clone()?, self.ui.fallback_font_index))
     }
 
     /// The window size, never smaller than what fits the search field and a few rows.
@@ -209,23 +199,32 @@ impl Config {
         let size = |value: f32, min: f32, max: f32| {
             if value.is_finite() { value.clamp(min, max) } else { min }
         };
-        let title_size = size(self.text.title_size, 6.0, 96.0);
-        let detail_size = size(self.text.detail_size, 6.0, 96.0);
+        let theme = match self.ui.theme {
+            Theme::Dark => egui::Theme::Dark,
+            Theme::Light => egui::Theme::Light,
+        };
+        let base = Style::themed(theme);
+        // The default sizes are 20, 16 and 13: the field and the details keep that ratio.
+        let title_size = size(self.ui.font_size, 6.0, 96.0);
+        let query_size = title_size * base.query_size / base.title_size;
+        let detail_size = (title_size * base.detail_size / base.title_size).max(6.0);
         let icon_size = size(self.list.icon_size, 0.0, 256.0);
+        let color = |own: Option<Color>, theme: Color32| own.map_or(theme, |color| color.0);
         Style {
             row_height: size(self.list.row_height, title_size + detail_size, 512.0).max(icon_size),
             icon_size,
-            query_size: size(self.text.query_size, 6.0, 96.0),
+            query_size,
             title_size,
             detail_size,
             rows_per_notch: size(self.list.rows_per_notch, 0.1, 50.0),
             corner_radius: self.window.corner_radius,
-            background: self.colors.background.0,
-            border: self.colors.border.0,
-            selected: self.colors.selected.0,
-            hovered: self.colors.hovered.0,
-            text: self.colors.text.0,
-            dim_text: self.colors.dim_text.0,
+            theme,
+            background: color(self.ui.background, base.background),
+            border: color(self.ui.border, base.border),
+            selected: color(self.ui.selected, base.selected),
+            hovered: color(self.ui.hovered, base.hovered),
+            text: color(self.ui.text, base.text),
+            dim_text: color(self.ui.dim_text, base.dim_text),
         }
     }
 }
@@ -250,28 +249,25 @@ mod tests {
     fn reads_every_section() {
         let config = Config::parse(
             r##"
+            [ui]
+            theme = "light"
+            font_size = 18
+            fallback_font = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
+            fallback_font_index = 6
+            background = "#000000cc"
+            selected = "#ff8800"
+
             [window]
             width = 800
             height = 500
             corner_radius = 0
 
-            [text]
-            title_size = 18
-
             [list]
             row_height = 56
             rows_per_notch = 3
 
-            [colors]
-            background = "#000000cc"
-            selected = "#ff8800"
-
             [icons]
             theme = "Papirus-Dark"
-
-            [fonts]
-            fallback = "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"
-            fallback_index = 6
 
             [launch]
             terminal = ["foot"]
@@ -286,12 +282,14 @@ mod tests {
         assert_eq!(config.window_size(), (800, 500));
         let style = config.style();
         assert_eq!(style.title_size, 18.0);
+        assert_eq!((style.query_size, style.detail_size), (22.5, 14.625));
+        assert_eq!(style.theme, egui::Theme::Light);
         assert_eq!(style.row_height, 56.0);
         assert_eq!(style.rows_per_notch, 3.0);
         assert_eq!(style.corner_radius, 0);
         assert_eq!(style.background, Color32::from_rgba_unmultiplied(0, 0, 0, 0xcc));
         assert_eq!(style.selected, Color32::from_rgb(0xff, 0x88, 0x00));
-        assert_eq!(style.text, Style::default().text);
+        assert_eq!(style.text, Style::themed(egui::Theme::Light).text);
         assert_eq!(config.icons.theme.as_deref(), Some("Papirus-Dark"));
         assert_eq!(config.launch.terminal, Some(vec!["foot".to_string()]));
         let command = |action| config.power.command(action).map(<[String]>::to_vec);
@@ -313,21 +311,24 @@ mod tests {
     fn rejects_typos_and_bad_colours_with_a_reason() {
         let typo = Config::parse("[window]\nwidht = 800\n").expect_err("unknown key");
         assert!(typo.contains("widht"), "{typo}");
-        let colour = Config::parse("[colors]\ntext = \"white\"\n").expect_err("bad colour");
+        let colour = Config::parse("[ui]\ntext = \"white\"\n").expect_err("bad colour");
         assert!(colour.contains("#rrggbb"), "{colour}");
-        assert!(Config::parse("[colors]\ntext = \"#12345\"\n").is_err());
-        assert!(Config::parse("[colors]\ntext = \"#ggg000\"\n").is_err());
+        assert!(Config::parse("[ui]\ntext = \"#12345\"\n").is_err());
+        assert!(Config::parse("[ui]\ntext = \"#ggg000\"\n").is_err());
+        let theme = Config::parse("[ui]\ntheme = \"blue\"\n").expect_err("no such theme");
+        assert!(theme.contains("dark") && theme.contains("light"), "{theme}");
     }
 
     #[test]
     fn keeps_sizes_drawable() {
         let config = Config::parse(
-            "[window]\nwidth = 10\nheight = 0\n[text]\ntitle_size = -5\n[list]\nrow_height = 1\nicon_size = 900\n",
+            "[window]\nwidth = 10\nheight = 0\n[ui]\nfont_size = -5\n[list]\nrow_height = 1\nicon_size = 900\n",
         )
         .expect("valid config");
         assert_eq!(config.window_size(), (240, 160));
         let style = config.style();
         assert_eq!(style.title_size, 6.0);
+        assert_eq!(style.detail_size, 6.0);
         assert_eq!(style.icon_size, 256.0);
         assert!(style.row_height >= style.icon_size);
     }
