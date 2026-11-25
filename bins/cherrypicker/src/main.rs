@@ -12,7 +12,8 @@ use cherrypicker_desktop::program::find_program;
 use cherrypicker_index::{
     Environment, gsettings_icon_theme, icon_theme, load, load_history, save_history,
 };
-use cherrypicker_launch::Scope;
+use cherrypicker_launch::dbus::{self, ActivationError};
+use cherrypicker_launch::{LaunchError, Launched, Scope};
 use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
 use cherrypicker_ui::launcher::{Item, Launcher};
@@ -118,15 +119,24 @@ fn main() -> ExitCode {
     let terminal = config.launch.terminal.as_deref();
     let app_id = entry.id.strip_suffix(".desktop").unwrap_or(&entry.id);
     let scope = Scope { app_id, description: &entry.name };
-    let launched =
+    let token = exit.activation_token.as_deref();
+    let from_command_line = || {
         cherrypicker_launch::command(entry, action, terminal, is_installed).and_then(|argv| {
-            cherrypicker_launch::spawn(
-                &argv,
-                entry.working_dir.as_deref(),
-                exit.activation_token.as_deref(),
-                Some(scope),
-            )
-        });
+            cherrypicker_launch::spawn(&argv, entry.working_dir.as_deref(), token, Some(scope))
+        })
+    };
+    let launched = match dbus::bus_name(entry) {
+        Some(name) => match dbus::activate(name, action.map(|action| action.id.as_str()), token) {
+            Ok(()) => Ok(Launched::default()),
+            // Many entries ask for D-Bus activation without installing a service for it.
+            Err(ActivationError::NotActivatable(reason)) => match from_command_line() {
+                Err(LaunchError::NoExec) => Err(LaunchError::DBus(reason)),
+                other => other,
+            },
+            Err(ActivationError::Failed(reason)) => Err(LaunchError::DBus(reason)),
+        },
+        None => from_command_line(),
+    };
     match launched {
         Ok(launched) => {
             if let Some(error) = launched.scope_error {

@@ -1,9 +1,11 @@
 //! Launching apps so they never belong to the launcher: own systemd scope, clean env
 //! and fds, xdg-activation token, terminal apps, D-Bus activation.
 //!
-//! For now: the command line (with a terminal for `Terminal=true`) and a detached
-//! process in its own process group. Scopes and activation tokens come later.
+//! Apps with `DBusActivatable=true` are started by the session bus ([`dbus`]); the others
+//! from their command line (with a terminal for `Terminal=true`), detached, in their own
+//! systemd scope ([`scope`]).
 
+pub mod dbus;
 pub mod scope;
 
 use std::fmt;
@@ -29,25 +31,26 @@ const TERMINALS: [&[&str]; 9] = [
 
 #[derive(Debug)]
 pub enum LaunchError {
-    /// The entry (or action) has no `Exec`; D-Bus activation is not supported yet.
+    /// The entry (or action) has no `Exec`, and it was not started over D-Bus.
     NoExec,
     Exec(ExecError),
     /// `Terminal=true` but none of the known terminals is installed.
     NoTerminal,
     Spawn(std::io::Error),
+    /// Asked the bus to start the app, and the bus or the app said no.
+    DBus(String),
 }
 
 impl fmt::Display for LaunchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            LaunchError::NoExec => {
-                f.write_str("the app has no Exec line, and D-Bus activation is not supported yet")
-            }
+            LaunchError::NoExec => f.write_str("the app has no Exec line to start it with"),
             LaunchError::Exec(error) => write!(f, "{error}"),
             LaunchError::NoTerminal => {
                 f.write_str("the app needs a terminal; install xdg-terminal-exec")
             }
             LaunchError::Spawn(error) => write!(f, "could not start the app: {error}"),
+            LaunchError::DBus(error) => write!(f, "could not start the app over D-Bus: {error}"),
         }
     }
 }

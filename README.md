@@ -54,6 +54,12 @@ one does not take the other down, and `systemctl --user` shows the app by name. 
 a user systemd, apps still start, just without a scope. The compositor gets an
 activation token, so the new window gets focus.
 
+Apps whose desktop file says `DBusActivatable=true` (Nautilus and other GNOME apps,
+for example) are asked over D-Bus to open a window, as the desktop entry spec says: a
+running app shows its window instead of a second copy starting, and one that is not
+running is started by the session bus in its own systemd unit. If the app installs no
+D-Bus service, it is started from its `Exec` line like any other.
+
 ## Settings
 
 Optional, in `~/.config/cherrypicker/config.toml` (or under `$XDG_CONFIG_HOME`). Every

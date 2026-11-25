@@ -8,8 +8,8 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 ```
 
-Tests that need a user systemd and a session bus (starting apps in their own scope)
-are ignored by default; on a desktop, run them with:
+Tests that need a user systemd and a session bus (starting apps in their own scope,
+D-Bus activation) are ignored by default; on a desktop, run them with:
 
 ```sh
 cargo test -p cherrypicker-launch -- --ignored
@@ -37,6 +37,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.
+   A `DBusActivatable=true` app with a D-Bus service (Nautilus) opens a window, and
+   starting it again while it runs brings up that window rather than a second process
+   (`pgrep -c nautilus` stays 1); its cgroup is `app-dbus-…` (see `/proc/<pid>/cgroup`).
 8. Running cherrypicker again while it is open closes it, and the second one exits
    too; a third run opens it again. After `pkill -9 cherrypicker` it still opens.
 9. Escape closes the launcher without starting anything. With the launcher open, click
