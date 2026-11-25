@@ -96,6 +96,11 @@ pub struct Launcher {
     fallback_font: Option<FontFace>,
 }
 
+/// Rows and labels take clicks but never the focus: the search field keeps it, so keys
+/// always go there. (egui moves the focus to the next focusable widget on Tab or an arrow
+/// before the field has locked it in, on the first key; typing was then lost.)
+const CLICK_ONLY: Sense = Sense::CLICK;
+
 /// Space between the row edge, the icon and the text.
 const ROW_PADDING: f32 = 12.0;
 /// Space between the title and the detail line.
@@ -500,7 +505,7 @@ impl View for Launcher {
                                 .font(FontId::monospace(style.title_size))
                                 .color(style.dim_text),
                         )
-                        .sense(Sense::click()),
+                        .sense(CLICK_ONLY),
                     );
                     back_clicked = back.clicked();
                     ui.add_space(4.0);
@@ -540,7 +545,7 @@ impl View for Launcher {
                             };
                             let (rect, response) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), style.row_height),
-                                Sense::click(),
+                                CLICK_ONLY,
                             );
                             let fill = if row == self.selected {
                                 Some(style.selected)
@@ -768,6 +773,19 @@ mod tests {
         let (_, flow) = press(&mut launcher, vec![text("files"), key(Key::Tab), key(Key::Enter)]);
         assert_eq!(flow, Flow::Launch);
         assert_eq!(launcher.chosen(), Some(Choice { item: 0, action: None }));
+    }
+
+    /// Tab or an arrow as the very first key came before the field had its focus lock,
+    /// so egui moved the focus to a clickable row and what was typed next was lost.
+    #[test]
+    fn typing_after_tab_or_an_arrow_as_the_first_key_reaches_the_field() {
+        for first in [Key::Tab, Key::ArrowDown, Key::ArrowUp] {
+            let mut launcher = browser();
+            let (_, flow) = press(&mut launcher, vec![key(first), text("fire"), key(Key::Enter)]);
+            assert_eq!(launcher.query, "fire", "after {first:?}");
+            assert_eq!(flow, Flow::Launch);
+            assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+        }
     }
 
     fn key(key: Key) -> egui::Event {
