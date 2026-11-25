@@ -2,6 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
+use cherrypicker_launch::power::PowerAction;
 use cherrypicker_ui::launcher::Style;
 use egui::Color32;
 use serde::Deserialize;
@@ -78,15 +79,40 @@ pub struct Launch {
     pub terminal: Option<Vec<String>>,
 }
 
+/// Commands of one's own for the power tab, each run instead of asking logind. One that
+/// is set is offered even when logind would not allow the action.
 #[derive(Debug, Clone, Default, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Power {
-    /// Locks the screen, e.g. `["swaylock"]`; logind's lock signal when unset (which a
-    /// locker has to listen for, as swayidle and hypridle do).
+    /// Locks the screen, e.g. `["swaylock", "-f"]`; logind's lock signal when unset
+    /// (which a locker has to listen for, as swayidle and hypridle do).
     pub lock: Option<Vec<String>>,
-    /// Ends the session, e.g. `["niri", "msg", "action", "quit"]`; logind ends it when
-    /// unset.
+    /// Ends the session, e.g. `["niri", "msg", "action", "quit"]`.
     pub logout: Option<Vec<String>>,
+    pub suspend: Option<Vec<String>>,
+    pub hibernate: Option<Vec<String>>,
+    pub reboot: Option<Vec<String>>,
+    pub poweroff: Option<Vec<String>>,
+}
+
+impl Power {
+    /// The command set for `action`, if any (an empty one counts as unset).
+    pub fn command(&self, action: PowerAction) -> Option<&[String]> {
+        let command = match action {
+            PowerAction::Lock => &self.lock,
+            PowerAction::LogOut => &self.logout,
+            PowerAction::Suspend => &self.suspend,
+            PowerAction::Hibernate => &self.hibernate,
+            PowerAction::Restart => &self.reboot,
+            PowerAction::ShutDown => &self.poweroff,
+        };
+        command.as_deref().filter(|argv| !argv.is_empty())
+    }
+
+    /// The actions that have a command set.
+    pub fn own(&self) -> Vec<PowerAction> {
+        PowerAction::ALL.into_iter().filter(|&action| self.command(action).is_some()).collect()
+    }
 }
 
 /// A colour written as `#rrggbb` or `#rrggbbaa`.
@@ -252,6 +278,8 @@ mod tests {
 
             [power]
             lock = ["swaylock", "-f"]
+            poweroff = ["systemctl", "poweroff"]
+            reboot = []
             "##,
         )
         .expect("valid config");
@@ -266,8 +294,15 @@ mod tests {
         assert_eq!(style.text, Style::default().text);
         assert_eq!(config.icons.theme.as_deref(), Some("Papirus-Dark"));
         assert_eq!(config.launch.terminal, Some(vec!["foot".to_string()]));
-        assert_eq!(config.power.lock, Some(vec!["swaylock".to_string(), "-f".to_string()]));
-        assert_eq!(config.power.logout, None);
+        let command = |action| config.power.command(action).map(<[String]>::to_vec);
+        assert_eq!(command(PowerAction::Lock), Some(vec!["swaylock".into(), "-f".into()]));
+        assert_eq!(
+            command(PowerAction::ShutDown),
+            Some(vec!["systemctl".into(), "poweroff".into()])
+        );
+        assert_eq!(command(PowerAction::LogOut), None);
+        assert_eq!(command(PowerAction::Restart), None, "an empty command is no command");
+        assert_eq!(config.power.own(), [PowerAction::Lock, PowerAction::ShutDown]);
         assert_eq!(
             config.fallback_font(),
             Some((PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"), 6))

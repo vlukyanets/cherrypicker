@@ -1,6 +1,6 @@
 //! Locking, logging out, suspending, restarting and shutting down through systemd-logind,
-//! for the power tab. Lock and log out can be done by commands of one's own instead
-//! (the screen locker of a shell, a compositor's quit); that is up to the caller.
+//! for the power tab. Any of them can be done by a command of one's own instead (the
+//! screen locker of a shell, a compositor's quit); that is up to the caller.
 
 use std::time::Duration;
 
@@ -109,19 +109,29 @@ fn connect() -> Result<zbus::Connection, String> {
         .map_err(|error| format!("cannot reach the system bus: {error}"))
 }
 
-/// The actions this system allows, in [`PowerAction::ALL`] order. Without logind only
-/// lock and log out are left (they may be done by commands of one's own).
-pub fn available() -> Vec<PowerAction> {
-    let connection = connect().ok();
-    let allowed = |action: PowerAction| {
+/// The actions to offer, in [`PowerAction::ALL`] order: those done by commands of
+/// one's own (`own`) always, the others when logind allows them. Without logind only
+/// lock and log out are left of those.
+pub fn available(own: &[PowerAction]) -> Vec<PowerAction> {
+    let asks_logind = |action: &PowerAction| action.manager_methods().is_some();
+    let needs_logind =
+        PowerAction::ALL.iter().any(|action| !own.contains(action) && asks_logind(action));
+    let connection = if needs_logind { connect().ok() } else { None };
+    offered(own, |action| {
         let Some((can, _)) = action.manager_methods() else { return true };
         let Some(connection) = &connection else { return false };
         zbus::block_on(connection.call_method(Some(LOGIND), MANAGER_PATH, Some(MANAGER), can, &()))
             .ok()
             .and_then(|reply| reply.body().deserialize::<String>().ok())
             .is_some_and(|answer| allows(&answer))
-    };
-    PowerAction::ALL.into_iter().filter(|&action| allowed(action)).collect()
+    })
+}
+
+fn offered(own: &[PowerAction], mut allowed: impl FnMut(PowerAction) -> bool) -> Vec<PowerAction> {
+    PowerAction::ALL
+        .into_iter()
+        .filter(|&action| own.contains(&action) || allowed(action))
+        .collect()
 }
 
 /// Does `action` through logind. Suspend, restart and the like may ask for a password
@@ -164,6 +174,17 @@ mod tests {
     }
 
     #[test]
+    fn an_own_command_is_offered_even_when_logind_says_no() {
+        let mut asked = Vec::new();
+        let offered = offered(&[PowerAction::Hibernate], |action| {
+            asked.push(action);
+            action.manager_methods().is_none()
+        });
+        assert_eq!(offered, [PowerAction::Lock, PowerAction::Hibernate, PowerAction::LogOut]);
+        assert!(!asked.contains(&PowerAction::Hibernate), "logind is not asked about it");
+    }
+
+    #[test]
     fn what_ends_the_session_asks_twice() {
         let asking: Vec<_> =
             PowerAction::ALL.into_iter().filter(|action| action.confirm().is_some()).collect();
@@ -175,7 +196,7 @@ mod tests {
     #[test]
     #[ignore = "needs logind"]
     fn logind_says_what_is_allowed() {
-        let actions = available();
+        let actions = available(&[]);
         assert_eq!(actions[0], PowerAction::Lock);
         assert!(actions.contains(&PowerAction::LogOut));
     }

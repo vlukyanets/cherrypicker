@@ -159,9 +159,10 @@ fn launcher(env: Environment) -> ExitCode {
     let power_actions: Arc<OnceLock<Vec<PowerAction>>> = Arc::default();
     let listed_actions = Arc::clone(&power_actions);
     let icon_actions = Arc::clone(&power_actions);
+    let own_power = config.power.own();
     let power = List::loading("Power", move || {
         listed_actions
-            .get_or_init(power::available)
+            .get_or_init(|| power::available(&own_power))
             .iter()
             .map(|&action| power_item(action))
             .collect()
@@ -235,15 +236,10 @@ fn power_item(action: PowerAction) -> Item {
     }
 }
 
-/// Locks, logs out or powers off: by the configured command for lock and log out when
-/// there is one, otherwise through logind.
+/// Locks, logs out or powers off: by the configured command when there is one,
+/// otherwise through logind.
 fn run_power(action: PowerAction, env: &Environment, config: &Config) -> ExitCode {
-    let own_command = match action {
-        PowerAction::Lock => config.power.lock.as_deref(),
-        PowerAction::LogOut => config.power.logout.as_deref(),
-        _ => None,
-    };
-    let done = match own_command.filter(|argv| !argv.is_empty()) {
+    let done = match config.power.command(action) {
         Some(argv) => {
             let scope = Scope { app_id: &argv[0], description: action.title() };
             let home = env.home().and_then(Path::to_str);

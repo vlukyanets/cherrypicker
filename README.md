@@ -120,6 +120,10 @@ fallback_index = 0   # the face inside a .ttc collection
 # Commands of your own for the Power tab; logind is used when unset.
 # lock = ["swaylock", "-f"]
 # logout = ["niri", "msg", "action", "quit"]
+# suspend = ["systemctl", "suspend"]
+# hibernate = ["systemctl", "hibernate"]
+# reboot = ["systemctl", "reboot"]
+# poweroff = ["systemctl", "poweroff"]
 ```
 
 A mistake in the file is reported on stderr and the defaults are used, so the launcher
@@ -158,8 +162,9 @@ one in a terminal instead (the terminal closes when the command ends).
 The Power tab locks the screen, suspends, hibernates, logs out, restarts and shuts
 down through systemd-logind, offering only what logind allows on this machine. Log out,
 restart and shut down ask for a second Enter. Locking through logind needs a locker that
-listens for it (swayidle and hypridle do); otherwise set your own `lock` command, and
-`logout` too if you like, in the `[power]` section below.
+listens for it (swayidle and hypridle do); otherwise set your own `lock` command in the
+`[power]` section below. Any action can have a command of its own there; one that has
+is offered even when logind would not allow it.
 
 Shortcuts work by key position, so they work the same in any layout.
 

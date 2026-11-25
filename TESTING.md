@@ -44,7 +44,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    The Power tab lists Lock, Suspend, Hibernate (only with swap to resume from), Log
    Out, Restart, Shut Down, with icons. Enter on Shut Down shows "Press Enter again to
    shut down" and does nothing yet; Up then Down takes that back. Lock locks the screen
-   (with a `lock` command in `[power]`, that command runs instead).
+   (with a `lock` command in `[power]`, that command runs instead). An action with a
+   command of its own in `[power]` (`hibernate = ["notify-send", "hibernate"]`, say) is
+   listed even where logind does not allow it, and runs that command.
 7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.
