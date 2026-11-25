@@ -50,7 +50,11 @@ fn main() -> ExitCode {
             print!("{}", cli::USAGE);
             ExitCode::SUCCESS
         }
-        Command::Dmenu { prompt } => dmenu(prompt.as_deref(), &env),
+        Command::Dmenu(options) => dmenu(&options, &env),
+        Command::Version => {
+            println!("cherrypicker {}", env!("CARGO_PKG_VERSION"));
+            ExitCode::SUCCESS
+        }
         Command::Launcher => launcher(env),
     }
 }
@@ -84,30 +88,48 @@ fn load_config(env: &Environment) -> Config {
 /// Picks one of the lines on stdin and prints it: for scripts, like dmenu. Read while
 /// the window opens. Not part of the launcher's open-or-close toggle: a script's picker
 /// neither closes the launcher nor is closed by its key.
-fn dmenu(prompt: Option<&str>, env: &Environment) -> ExitCode {
+fn dmenu(options: &cli::Dmenu, env: &Environment) -> ExitCode {
     let config = load_config(env);
-    let lines = List::loading("Lines", || {
+    // Each item's line number in the input, for --index; set when the input is read.
+    let numbers: Arc<OnceLock<Vec<usize>>> = Arc::default();
+    let read_numbers = Arc::clone(&numbers);
+    let mut lines = List::loading("Lines", move || {
         let mut input = Vec::new();
         let _ = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut input);
-        cli::dmenu_lines(&input).iter().map(|line| Item::new(line)).collect()
+        let lines = cli::dmenu_lines(&input);
+        let _ = read_numbers.set(lines.iter().map(|(number, _)| *number).collect());
+        lines.iter().map(|(_, line)| Item::new(line)).collect()
     })
-    .with_hint(prompt.unwrap_or("Search"))
-    .with_messages("Reading the input…", "No matching lines")
-    .taking_query("Enter returns the text as typed");
+    .with_hint(options.prompt.as_deref().unwrap_or("Search"))
+    .with_messages("Reading the input…", "No matching lines");
+    if !options.only_match {
+        lines = lines.taking_query("Enter returns the text as typed");
+    }
     let mut picker = Launcher::new()
         .list(lines)
         .with_style(config.style())
         .with_fallback_font(config.fallback_font())
         .with_font(find_font(&config));
+    if options.password {
+        picker = picker.hiding_the_query();
+    }
     let (width, height) = config.window_size();
     if let Err(error) = cherrypicker_ui::run(&mut picker, width, height, None) {
         eprintln!("cherrypicker: {error}");
         return ExitCode::FAILURE;
     }
     let Some(chosen) = picker.chosen() else { return ExitCode::from(1) };
-    let line = picker.item(chosen).map(|item| item.title.as_str());
-    println!("{}", cli::dmenu_answer(line, &chosen.query, chosen.alternate));
-    ExitCode::SUCCESS
+    let picked = chosen.item.zip(picker.item(chosen)).map(|(index, item)| {
+        let number = numbers.get().and_then(|numbers| numbers.get(index)).copied();
+        (number.unwrap_or(index), item.title.as_str())
+    });
+    match cli::dmenu_answer(options, picked, &chosen.query, chosen.alternate) {
+        Some(answer) => {
+            println!("{answer}");
+            ExitCode::SUCCESS
+        }
+        None => ExitCode::from(1),
+    }
 }
 
 /// The launcher: apps, windows, commands and power actions.

@@ -62,7 +62,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 9. `printf 'one\ntwo\nthree\n' | cherrypicker --dmenu -p Pick` shows the three lines
    under "Pick"; `tw` and Enter prints `two`, Shift+Enter prints `tw`, Escape prints
    nothing and `echo $?` says 1. With the launcher open, a dmenu picker opens too and
-   neither closes the other.
+   neither closes the other. With `--index`, `tw` and Enter prints `1`; with
+   `--only-match`, Enter on `xyz` does nothing; with `--password`, the field shows dots.
+   `dmenu`-style options (`-i -l 10 -nb '#222'`) are taken without complaint.
 10. Escape closes the launcher without starting anything. With the launcher open, click
    another window: it gets the keyboard (copy a word there with Ctrl+C); click the
    launcher again and Ctrl+V pastes that word.

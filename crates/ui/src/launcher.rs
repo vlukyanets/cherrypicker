@@ -344,6 +344,8 @@ pub struct Launcher {
     fallback_font: Option<FontFace>,
     /// Finds the font to draw the text with, on the first frame; usually done by then.
     font: Option<Box<dyn FnOnce() -> Option<FontFace>>>,
+    /// The field shows dots for what is typed.
+    hide_query: bool,
 }
 
 /// Rows and labels take clicks but never the focus: the search field keeps it, so keys
@@ -445,6 +447,7 @@ impl Launcher {
             style: Style::default(),
             fallback_font: None,
             font: None,
+            hide_query: false,
         }
     }
 
@@ -476,6 +479,12 @@ impl Launcher {
     /// search early, on another thread (see [`crate::find_font`]).
     pub fn with_font(mut self, find: impl FnOnce() -> Option<FontFace> + 'static) -> Launcher {
         self.font = Some(Box::new(find));
+        self
+    }
+
+    /// Shows dots in the search field for what is typed, as for a password.
+    pub fn hiding_the_query(mut self) -> Launcher {
+        self.hide_query = true;
         self
     }
 
@@ -898,6 +907,7 @@ impl View for Launcher {
                         // Tab switches tabs; it must not move the focus off the field
                         // (egui does that before the view sees the key).
                         .lock_focus(true)
+                        .password(self.hide_query)
                         // The hint is laid out on its own and ignores `font`, so it
                         // gets the same font explicitly.
                         .hint_text(RichText::new(hint).font(FontId::monospace(style.query_size)))
@@ -1298,6 +1308,33 @@ mod tests {
 
     /// Tab or an arrow as the very first key came before the field had its focus lock,
     /// so egui moved the focus to a clickable row and what was typed next was lost.
+    /// Every text drawn in a frame after typing `typed`.
+    fn drawn_text(launcher: &mut Launcher, typed: &str) -> String {
+        let (ctx, _) = press(launcher, vec![text(typed)]);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            launcher.ui(ui);
+        });
+        output.textures_delta.clear();
+        fn collect(shape: &egui::Shape, into: &mut String) {
+            match shape {
+                egui::Shape::Text(text) => into.push_str(text.galley.text()),
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, into)),
+                _ => {}
+            }
+        }
+        let mut drawn = String::new();
+        output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut drawn));
+        drawn
+    }
+
+    #[test]
+    fn a_hidden_query_is_not_drawn() {
+        assert!(drawn_text(&mut apps(vec![app("Files")]), "hunter2").contains("hunter2"));
+        let mut hidden = apps(vec![app("Files")]).hiding_the_query();
+        assert!(!drawn_text(&mut hidden, "hunter2").contains("hunter2"));
+        assert_eq!(hidden.query, "hunter2");
+    }
+
     /// A file that turns out not to be a font is left out: egui would panic on it.
     #[test]
     fn draws_with_the_configured_font_before_the_built_in_ones() {

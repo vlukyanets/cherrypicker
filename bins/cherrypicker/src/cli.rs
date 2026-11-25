@@ -1,63 +1,121 @@
 //! The command line: the launcher by default, or a dmenu-style picker for scripts.
 
 pub const USAGE: &str = "\
-Usage: cherrypicker [--dmenu [--prompt TEXT]]
+Usage: cherrypicker [--dmenu [OPTION]...]
 
   (no options)        open the launcher; run again to close it
-  --dmenu             pick one of the lines read from stdin and print it to stdout;
+  -d, --dmenu         pick one of the lines read from stdin and print it to stdout;
                       exit status 1 when closed without picking
-  -p, --prompt TEXT   in dmenu mode, the text shown in the empty search field
+  -v, --version       print the version
   -h, --help          show this help
+
+With --dmenu:
+  -p, --prompt TEXT   the text shown in the empty search field
+  --index             print the number of the picked line (the first is 0), or -1
+                      for text typed in
+  --only-match        pick only from the lines: never print what was typed
+                      (also -no-custom, --require-match)
+  --password          show dots for what is typed, as for a password
+
+Accepted for scripts written for dmenu, without effect (the look comes from
+config.toml): -i, -b, -f, -l LINES, -m MONITOR, -fn FONT, -nb, -nf, -sb, -sf COLOUR,
+-w WINDOW, and --lines, --insensitive.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
     Launcher,
-    Dmenu { prompt: Option<String> },
+    Dmenu(Dmenu),
+    Version,
     Help,
 }
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Dmenu {
+    pub prompt: Option<String>,
+    pub index: bool,
+    pub only_match: bool,
+    pub password: bool,
+}
+
+/// dmenu's options for its look and placement; they take a value.
+const IGNORED_WITH_VALUE: [&str; 9] =
+    ["-l", "--lines", "-m", "-fn", "-nb", "-nf", "-sb", "-sf", "-w"];
+/// dmenu's flags for case-insensitive matching (always so here), the bottom of the
+/// screen and grabbing the keyboard (a layer shell window gets it as it opens).
+const IGNORED: [&str; 4] = ["-i", "--insensitive", "-b", "-f"];
 
 /// Reads the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut dmenu = false;
-    let mut prompt = None;
+    let mut options = Dmenu::default();
+    // The first option given that needs --dmenu, to name it if --dmenu is missing.
+    let mut dmenu_option: Option<String> = None;
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
-        match arg.as_str() {
-            "--dmenu" => dmenu = true,
-            "-p" | "--prompt" => {
-                prompt = Some(args.next().ok_or_else(|| format!("{arg} needs a text after it"))?);
+        let (name, inline_value) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        let mut value = || {
+            inline_value
+                .clone()
+                .or_else(|| args.next())
+                .ok_or_else(|| format!("{name} needs a value after it"))
+        };
+        match name {
+            "-d" | "--dmenu" => {
+                dmenu = true;
+                continue;
             }
             "-h" | "--help" => return Ok(Command::Help),
-            _ => match arg.strip_prefix("--prompt=") {
-                Some(text) => prompt = Some(text.to_string()),
-                None => return Err(format!("unknown option {arg}")),
-            },
+            "-v" | "--version" => return Ok(Command::Version),
+            "-p" | "--prompt" => options.prompt = Some(value()?),
+            "--index" => options.index = true,
+            "--only-match" | "--require-match" | "-no-custom" => options.only_match = true,
+            // fuzzel's --password=CHARACTER: the field shows dots whatever it says.
+            "--password" | "-password" => options.password = true,
+            name if IGNORED_WITH_VALUE.contains(&name) => drop(value()?),
+            name if IGNORED.contains(&name) => {}
+            _ => return Err(format!("unknown option {arg}")),
         }
+        dmenu_option.get_or_insert_with(|| name.to_string());
     }
-    match (dmenu, prompt) {
-        (true, prompt) => Ok(Command::Dmenu { prompt }),
+    match (dmenu, dmenu_option) {
+        (true, _) => Ok(Command::Dmenu(options)),
         (false, None) => Ok(Command::Launcher),
-        (false, Some(_)) => Err("--prompt works only with --dmenu".into()),
+        (false, Some(option)) => Err(format!("{option} works only with --dmenu")),
     }
 }
 
-/// The lines to pick from: one per input line, without empty ones (there is nothing to
-/// show or find in those). Invalid UTF-8 is shown with replacement characters.
-pub fn dmenu_lines(input: &[u8]) -> Vec<String> {
+/// The lines to pick from, each with its number in the input (from 0), without empty
+/// ones (there is nothing to show or find in those). Invalid UTF-8 is shown with
+/// replacement characters.
+pub fn dmenu_lines(input: &[u8]) -> Vec<(usize, String)> {
     String::from_utf8_lossy(input)
         .lines()
-        .filter(|line| !line.trim().is_empty())
-        .map(str::to_string)
+        .enumerate()
+        .filter(|(_, line)| !line.trim().is_empty())
+        .map(|(number, line)| (number, line.to_string()))
         .collect()
 }
 
-/// What dmenu mode prints: the line picked, or what was typed when it was picked with
-/// Shift+Enter or matched no line.
-pub fn dmenu_answer<'a>(picked_line: Option<&'a str>, query: &'a str, alternate: bool) -> &'a str {
-    match picked_line {
-        Some(line) if !alternate => line,
-        _ => query,
+/// What dmenu mode prints for a pick: the line, or what was typed when it was picked
+/// with Shift+Enter or matched no line; with `--index` the line's number, -1 for typed
+/// text. `None`: nothing is picked yet (`--only-match` takes no typed text).
+pub fn dmenu_answer(
+    options: &Dmenu,
+    picked: Option<(usize, &str)>,
+    query: &str,
+    alternate: bool,
+) -> Option<String> {
+    let line = picked.filter(|_| !alternate || options.only_match);
+    match (line, options.index) {
+        (Some((number, _)), true) => Some(number.to_string()),
+        (Some((_, line)), false) => Some(line.to_string()),
+        (None, _) if options.only_match => None,
+        (None, true) => Some("-1".to_string()),
+        (None, false) => Some(query.to_string()),
     }
 }
 
@@ -72,31 +130,92 @@ mod tests {
     #[test]
     fn reads_the_options() {
         assert_eq!(parse_args(&[]), Ok(Command::Launcher));
-        assert_eq!(parse_args(&["--dmenu"]), Ok(Command::Dmenu { prompt: None }));
+        assert_eq!(parse_args(&["--dmenu"]), Ok(Command::Dmenu(Dmenu::default())));
         let prompt = Some("Pick one".to_string());
-        assert_eq!(parse_args(&["--dmenu", "-p", "Pick one"]), Ok(Command::Dmenu { prompt }));
-        let prompt = Some("x".to_string());
-        assert_eq!(parse_args(&["--prompt=x", "--dmenu"]), Ok(Command::Dmenu { prompt }));
+        let picker = Dmenu { prompt, ..Dmenu::default() };
+        assert_eq!(parse_args(&["--dmenu", "-p", "Pick one"]), Ok(Command::Dmenu(picker)));
+        let picker = Dmenu { prompt: Some("x".to_string()), ..Dmenu::default() };
+        assert_eq!(parse_args(&["--prompt=x", "-d"]), Ok(Command::Dmenu(picker)));
         assert_eq!(parse_args(&["--help"]), Ok(Command::Help));
+        assert_eq!(parse_args(&["-v"]), Ok(Command::Version));
+    }
+
+    #[test]
+    fn reads_the_options_of_fuzzel_and_rofi() {
+        let picker = Dmenu { index: true, only_match: true, password: true, prompt: None };
+        let args = ["--dmenu", "--index", "--only-match", "--password"];
+        assert_eq!(parse_args(&args), Ok(Command::Dmenu(picker.clone())));
+        let args = ["--dmenu", "--index", "-no-custom", "--password=*"];
+        assert_eq!(parse_args(&args), Ok(Command::Dmenu(picker)));
+    }
+
+    /// A script written for dmenu runs unchanged; its look is the config's.
+    #[test]
+    fn takes_dmenus_look_and_placement_and_ignores_it() {
+        let args = [
+            "-dmenu",
+            "-i",
+            "-l",
+            "10",
+            "-b",
+            "-f",
+            "-m",
+            "0",
+            "-fn",
+            "monospace:size=10",
+            "-nb",
+            "#222",
+            "-nf",
+            "#bbb",
+            "-sb",
+            "#005577",
+            "-sf",
+            "#eee",
+            "-w",
+            "0x1",
+            "--lines=5",
+            "-p",
+            "Run:",
+        ];
+        assert!(parse_args(&args).is_err(), "-dmenu is rofi's spelling; not taken");
+        let picker = Dmenu { prompt: Some("Run:".to_string()), ..Dmenu::default() };
+        assert_eq!(parse_args(&args[1..]).map(|_| ()), Err("-i works only with --dmenu".into()));
+        let mut with_dmenu = vec!["--dmenu"];
+        with_dmenu.extend(&args[1..]);
+        assert_eq!(parse_args(&with_dmenu), Ok(Command::Dmenu(picker)));
     }
 
     #[test]
     fn says_what_is_wrong() {
-        assert_eq!(parse_args(&["--dmenu", "-p"]), Err("-p needs a text after it".into()));
+        assert_eq!(parse_args(&["--dmenu", "-p"]), Err("-p needs a value after it".into()));
+        assert_eq!(parse_args(&["--dmenu", "-l"]), Err("-l needs a value after it".into()));
         assert_eq!(parse_args(&["--frobnicate"]), Err("unknown option --frobnicate".into()));
-        assert!(parse_args(&["-p", "x"]).is_err());
+        assert_eq!(parse_args(&["-p", "x"]), Err("-p works only with --dmenu".into()));
+        assert_eq!(parse_args(&["--index"]), Err("--index works only with --dmenu".into()));
     }
 
     #[test]
-    fn takes_every_non_empty_line() {
-        assert_eq!(dmenu_lines(b"one\n\n  \ntwo words\r\nthree"), ["one", "two words", "three"]);
-        assert_eq!(dmenu_lines(b"bad \xff byte\n"), ["bad \u{fffd} byte"]);
+    fn takes_every_non_empty_line_with_its_number() {
+        let lines = dmenu_lines(b"one\n\n  \ntwo words\r\nthree");
+        assert_eq!(lines, [(0, "one".into()), (3, "two words".into()), (4, "three".into())]);
+        assert_eq!(dmenu_lines(b"bad \xff byte\n"), [(0, "bad \u{fffd} byte".into())]);
     }
 
     #[test]
     fn prints_the_line_or_what_was_typed() {
-        assert_eq!(dmenu_answer(Some("firefox"), "fi", false), "firefox");
-        assert_eq!(dmenu_answer(Some("firefox"), "fi", true), "fi");
-        assert_eq!(dmenu_answer(None, "something new", false), "something new");
+        let plain = Dmenu::default();
+        let answer = |options, picked, alternate| dmenu_answer(options, picked, "fi", alternate);
+        assert_eq!(answer(&plain, Some((2, "firefox")), false).as_deref(), Some("firefox"));
+        assert_eq!(answer(&plain, Some((2, "firefox")), true).as_deref(), Some("fi"));
+        assert_eq!(answer(&plain, None, false).as_deref(), Some("fi"));
+
+        let index = Dmenu { index: true, ..Dmenu::default() };
+        assert_eq!(answer(&index, Some((2, "firefox")), false).as_deref(), Some("2"));
+        assert_eq!(answer(&index, Some((2, "firefox")), true).as_deref(), Some("-1"));
+        assert_eq!(answer(&index, None, false).as_deref(), Some("-1"));
+
+        let only = Dmenu { only_match: true, ..Dmenu::default() };
+        assert_eq!(answer(&only, Some((2, "firefox")), true).as_deref(), Some("firefox"));
+        assert_eq!(answer(&only, None, false), None);
     }
 }

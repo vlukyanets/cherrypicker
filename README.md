@@ -75,6 +75,19 @@ exits with status 1 and prints nothing. The window opens while stdin is still be
 read. A dmenu picker stays out of the launcher's toggle: it does not close an open
 launcher, and the launcher key does not close it.
 
+Options for scripts, as fuzzel and rofi have them:
+
+| Option | Does |
+|---|---|
+| `-p`, `--prompt TEXT` | shows TEXT in the empty search field |
+| `--index` | prints the number of the picked line in the input (from 0), or -1 for typed text |
+| `--only-match` (`-no-custom`, `--require-match`) | picks only from the lines; what you type alone is never printed |
+| `--password` | shows dots for what you type: `cherrypicker --dmenu --password -p Passphrase </dev/null` |
+
+dmenu's options for its look and placement (`-i`, `-b`, `-f`, `-l`, `-m`, `-fn`, `-nb`,
+`-nf`, `-sb`, `-sf`, `-w`) are accepted and do nothing, so scripts written for dmenu
+run unchanged; the look comes from the settings below.
+
 ## Settings
 
 Optional, in `~/.config/cherrypicker/config.toml` (or under `$XDG_CONFIG_HOME`). Every
