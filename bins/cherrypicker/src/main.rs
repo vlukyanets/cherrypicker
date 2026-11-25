@@ -190,6 +190,13 @@ fn item(entry: &DesktopEntry, weight: f64) -> Item {
         haystack,
         weight,
         actions: entry.actions.iter().map(|action| action.name.clone()).collect(),
+        // What its windows report as their app id: mostly the desktop file ID, for
+        // older apps the class in StartupWMClass.
+        app_ids: [entry.id.strip_suffix(".desktop"), entry.startup_wm_class.as_deref()]
+            .into_iter()
+            .flatten()
+            .map(str::to_string)
+            .collect(),
     }
 }
 

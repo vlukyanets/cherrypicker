@@ -17,8 +17,9 @@ below is the plan; update this file when the code diverges from it.
 - Wayland: our own client code on the raw protocol bindings (`wayland-client`,
   `wayland-protocols`, `wayland-protocols-wlr`) and `xkbcommon`. No client toolkits or
   windowing frameworks: no smithay-client-toolkit, winit, eframe, iced, GTK, Qt.
-- Scope of the first version: desktop applications only (plus their actions).
-  Calculator, emoji, window switching and the like come later, if ever.
+- Scope of the first version: desktop applications (plus their actions) and a list of
+  the open windows to switch to (wlr-foreign-toplevel-management). Calculator, emoji
+  and the like come later, if ever.
 
 ## Repository rules
 

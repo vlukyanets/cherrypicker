@@ -30,10 +30,14 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
 4. Up/Down and Page Up/Page Down move the selection and keep it in view; the mouse
    wheel scrolls.
 5. Enter starts the selected app and the launcher closes; so does a click on a row.
-6. Firefox has a › at the right of its row. Tab (or Right, a right click, a click on
-   the ›) lists its actions under "‹ Firefox"; typing `priv` leaves "New Private
-   Window", and Enter opens a private window. Escape goes back to the apps with the
-   query as it was; a second Escape closes the launcher.
+6. Firefox has a › at the right of its row. Right at the end of the query (or a right
+   click, a click on the ›) lists its actions under "‹ Firefox"; typing `priv` leaves
+   "New Private Window", and Enter opens a private window. Escape goes back to the
+   apps with the query as it was; a second Escape closes the launcher.
+   Tab and Shift+Tab switch between Apps and Windows (on niri, Sway, Hyprland; no
+   Windows tab on GNOME or KDE). Windows lists the open windows with their app's icon
+   and name, the query kept; Enter on a window on another workspace focuses it there.
+   Tab as the very first key, then typing: the text goes into the field.
 7. A `Terminal=true` app (btop, htop) opens in a terminal. A started app has its own
    scope: `systemctl --user list-units 'app-cherrypicker-*'` lists it, and it keeps
    running after `pkill cherrypicker`.

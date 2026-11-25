@@ -1,5 +1,7 @@
-//! The launcher view: a search field over a list of results.
+//! The launcher view: a search field over a list of results, in modes that Tab switches
+//! between: the apps, and the open windows when the compositor lists them.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -13,6 +15,7 @@ use egui::{
 use crate::fonts::{FallbackFonts, FontFace};
 use crate::icons;
 use crate::shell::{Flow, View};
+use crate::windows::{Window, WindowId};
 
 /// Finds the icon file of every item, in item order, for an icon of `size` logical pixels
 /// at an integer `scale`. Runs on a background thread: theme lookup takes a while.
@@ -35,8 +38,42 @@ pub struct Item {
     pub haystack: Haystack,
     /// The launch history weight; more used items rank higher.
     pub weight: f64,
-    /// The titles of the item's actions ("New Private Window"), listed on Tab.
+    /// The titles of the item's actions ("New Private Window"), listed on Right.
     pub actions: Vec<String>,
+    /// The app ids its windows may report (the desktop file ID without `.desktop`,
+    /// `StartupWMClass`), to show the app's name and icon on them. Case does not matter.
+    pub app_ids: Vec<String>,
+}
+
+/// What the list shows; Tab and Shift+Tab go through them in this order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Mode {
+    Apps,
+    Windows,
+}
+
+impl Mode {
+    fn label(self) -> &'static str {
+        match self {
+            Mode::Apps => "Apps",
+            Mode::Windows => "Windows",
+        }
+    }
+}
+
+/// An open window and the app it belongs to.
+struct WindowRow {
+    window: Window,
+    /// Index into the items.
+    item: Option<usize>,
+}
+
+/// The open windows, ready to rank.
+#[derive(Default)]
+struct WindowList {
+    rows: Vec<WindowRow>,
+    haystacks: Vec<Haystack>,
+    weights: Vec<f64>,
 }
 
 /// What the user picked: an item, or one of its actions.
@@ -76,8 +113,13 @@ pub struct Launcher {
     haystacks: Vec<Haystack>,
     weights: Vec<f64>,
     query: String,
+    mode: Mode,
     /// Set while the actions of an item are listed.
     actions_of: Option<ActionList>,
+    /// The open windows; `None` when the compositor does not list them.
+    windows: Option<WindowList>,
+    /// Lowercase app id → index into the items.
+    items_by_app_id: HashMap<String, usize>,
     /// Indexes into `items` (or into the listed actions), best first.
     results: Vec<usize>,
     /// Row in `results`.
@@ -169,7 +211,10 @@ impl Launcher {
             haystacks: Vec::new(),
             weights: Vec::new(),
             query: String::new(),
+            mode: Mode::Apps,
             actions_of: None,
+            windows: None,
+            items_by_app_id: HashMap::new(),
             results: Vec::new(),
             selected: 0,
             scroll_to_selected: false,
@@ -188,9 +233,33 @@ impl Launcher {
         self.icons = vec![None; items.len()];
         self.haystacks = items.iter().map(|item| item.haystack.clone()).collect();
         self.weights = items.iter().map(|item| item.weight).collect();
+        self.items_by_app_id.clear();
+        for (index, item) in items.iter().enumerate() {
+            for app_id in &item.app_ids {
+                self.items_by_app_id.entry(app_id.to_lowercase()).or_insert(index);
+            }
+        }
         self.items = items;
         self.loaded = true;
+        // Windows listed before the apps were read get their apps now.
+        if let Some(list) = self.windows.take() {
+            self.windows = Some(self.window_list(list.rows.into_iter().map(|row| row.window)));
+        }
         self.refilter();
+    }
+
+    fn window_list(&self, windows: impl IntoIterator<Item = Window>) -> WindowList {
+        let mut list = WindowList::default();
+        for window in windows {
+            let item = self.items_by_app_id.get(&window.app_id.to_lowercase()).copied();
+            // The app's name finds its windows too: "files" finds a Nautilus window.
+            let app_name = item.map(|item| self.items[item].title.as_str());
+            let others = app_name.into_iter().chain([window.app_id.as_str()]);
+            list.haystacks.push(Haystack::new(&window.title, others));
+            list.weights.push(0.0);
+            list.rows.push(WindowRow { window, item });
+        }
+        list
     }
 
     fn start_loading_items(&mut self, ctx: &egui::Context, load: Loader) {
@@ -291,16 +360,50 @@ impl Launcher {
     }
 
     fn refilter(&mut self) {
-        self.results = match &self.actions_of {
-            Some(list) => rank(&self.query, &list.haystacks, &list.weights),
-            None => rank(&self.query, &self.haystacks, &self.weights),
+        self.results = match (self.mode, &self.actions_of, &self.windows) {
+            (Mode::Windows, _, Some(list)) => rank(&self.query, &list.haystacks, &list.weights),
+            (Mode::Windows, _, None) => Vec::new(),
+            (Mode::Apps, Some(list), _) => rank(&self.query, &list.haystacks, &list.weights),
+            (Mode::Apps, None, _) => rank(&self.query, &self.haystacks, &self.weights),
         };
         self.selected = 0;
         self.scroll_to_selected = true;
     }
 
-    /// What the row stands for.
+    /// The modes there is something to show in.
+    fn modes(&self) -> &'static [Mode] {
+        if self.windows.is_some() { &[Mode::Apps, Mode::Windows] } else { &[Mode::Apps] }
+    }
+
+    /// The next mode (or the previous one), keeping the query.
+    fn switch_mode(&mut self, ctx: &egui::Context, forward: bool) {
+        let modes = self.modes();
+        let at = modes.iter().position(|&mode| mode == self.mode).unwrap_or(0);
+        let next = if forward { at + 1 } else { at + modes.len() - 1 };
+        self.set_mode(ctx, modes[next % modes.len()]);
+    }
+
+    fn set_mode(&mut self, ctx: &egui::Context, mode: Mode) {
+        // The actions belong to the apps; their query is not the one to search with.
+        self.close_actions(ctx);
+        if mode != self.mode {
+            self.mode = mode;
+            self.refilter();
+            self.cursor_to_end(ctx);
+        }
+    }
+
+    /// The window in `row`, in the window mode.
+    fn window_at(&self, row: usize) -> Option<WindowId> {
+        let list = self.windows.as_ref().filter(|_| self.mode == Mode::Windows)?;
+        Some(list.rows[*self.results.get(row)?].window.id)
+    }
+
+    /// What the row stands for, in the app mode.
     fn choice(&self, row: usize) -> Option<Choice> {
+        if self.mode != Mode::Apps {
+            return None;
+        }
         let &index = self.results.get(row)?;
         Some(match &self.actions_of {
             Some(list) => Choice { item: list.item, action: Some(index) },
@@ -309,7 +412,8 @@ impl Launcher {
     }
 
     fn has_actions(&self, row: usize) -> bool {
-        self.actions_of.is_none()
+        self.mode == Mode::Apps
+            && self.actions_of.is_none()
             && self.results.get(row).is_some_and(|&index| !self.items[index].actions.is_empty())
     }
 
@@ -368,6 +472,21 @@ impl Launcher {
 }
 
 impl View for Launcher {
+    fn set_windows(&mut self, windows: Vec<Window>) {
+        // Titles change all the time (a terminal's, say); the selection stays on its
+        // window rather than jumping back to the top.
+        let selected = self.window_at(self.selected);
+        self.windows = Some(self.window_list(windows));
+        if self.mode == Mode::Windows {
+            self.refilter();
+            if let Some(row) = selected
+                .and_then(|id| (0..self.results.len()).find(|&row| self.window_at(row) == Some(id)))
+            {
+                self.selected = row;
+            }
+        }
+    }
+
     fn setup(&mut self, ctx: &egui::Context) {
         let style = self.style;
         ctx.set_visuals(egui::Visuals::dark());
@@ -407,26 +526,27 @@ impl View for Launcher {
         let ctx = ui.ctx().clone();
         let (at_start, at_end) = self.cursor_at_edges(&ctx);
         let in_actions = self.actions_of.is_some();
+        let in_apps = self.mode == Mode::Apps;
         let query_empty = self.query.is_empty();
-        let (back, into) = ui.input_mut(|input| {
+        let (previous_mode, next_mode, back, into) = ui.input_mut(|input| {
             // Shift+Tab first: a plain Tab pattern matches it too. Both are taken even
             // when they do nothing, so the field keeps the focus.
-            let shift_tab = input.consume_key(Modifiers::SHIFT, Key::Tab);
-            let tab = input.consume_key(Modifiers::NONE, Key::Tab);
-            if in_actions {
-                let back = shift_tab
-                    || input.consume_key(Modifiers::NONE, Key::Escape)
+            let previous_mode = input.consume_key(Modifiers::SHIFT, Key::Tab);
+            let next_mode = input.consume_key(Modifiers::NONE, Key::Tab);
+            let back = in_actions
+                && (input.consume_key(Modifiers::NONE, Key::Escape)
                     || (at_start && input.consume_key(Modifiers::NONE, Key::ArrowLeft))
-                    || (query_empty && input.consume_key(Modifiers::NONE, Key::Backspace));
-                (back, false)
-            } else {
-                let right = at_end
-                    && !input.modifiers.shift
-                    && input.consume_key(Modifiers::NONE, Key::ArrowRight);
-                (false, tab || right)
-            }
+                    || (query_empty && input.consume_key(Modifiers::NONE, Key::Backspace)));
+            let into = in_apps
+                && !in_actions
+                && at_end
+                && !input.modifiers.shift
+                && input.consume_key(Modifiers::NONE, Key::ArrowRight);
+            (previous_mode, next_mode, back, into)
         });
-        if back {
+        if previous_mode || next_mode {
+            self.switch_mode(&ctx, next_mode);
+        } else if back {
             self.close_actions(&ctx);
         } else if into {
             self.open_actions(&ctx, self.selected);
@@ -446,7 +566,9 @@ impl View for Launcher {
         if escape {
             return Flow::Exit;
         }
-        if enter && !self.loaded {
+        if enter && let Some(window) = self.window_at(self.selected) {
+            return Flow::Activate(window);
+        } else if enter && in_apps && !self.loaded {
             self.launch_when_loaded = true;
         } else if enter && let Some(choice) = self.choice(self.selected) {
             self.chosen = Some(choice);
@@ -464,6 +586,7 @@ impl View for Launcher {
         let mut clicked = None;
         let mut actions_clicked = None;
         let mut back_clicked = false;
+        let mut mode_clicked = None;
         egui::Frame::new()
             .fill(style.background)
             .stroke(Stroke::new(1.0, style.border))
@@ -471,15 +594,15 @@ impl View for Launcher {
             .inner_margin(12)
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
-                let hint = if self.actions_of.is_some() {
-                    "Search actions"
-                } else {
-                    "Search applications"
+                let hint = match (self.mode, self.actions_of.is_some()) {
+                    (Mode::Windows, _) => "Search windows",
+                    (Mode::Apps, true) => "Search actions",
+                    (Mode::Apps, false) => "Search applications",
                 };
                 let field = ui.add(
                     TextEdit::singleline(&mut self.query)
                         .id(field_id())
-                        // Tab lists actions; it must not move the focus off the field
+                        // Tab switches modes; it must not move the focus off the field
                         // (egui does that before the view sees the key).
                         .lock_focus(true)
                         // The hint is laid out on its own and ignores `font`, so it
@@ -498,6 +621,24 @@ impl View for Launcher {
                     self.refilter();
                 }
                 ui.add_space(8.0);
+                if self.modes().len() > 1 {
+                    ui.horizontal(|ui| {
+                        for &mode in self.modes() {
+                            let mut label = RichText::new(format!(" {} ", mode.label()))
+                                .font(FontId::monospace(style.title_size));
+                            label = if mode == self.mode {
+                                label.color(style.text).background_color(style.selected)
+                            } else {
+                                label.color(style.dim_text)
+                            };
+                            let tab = ui.add(egui::Label::new(label).sense(CLICK_ONLY));
+                            if tab.clicked() {
+                                mode_clicked = Some(mode);
+                            }
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
                 if let Some(list) = &self.actions_of {
                     let back = ui.add(
                         egui::Label::new(
@@ -511,10 +652,13 @@ impl View for Launcher {
                     ui.add_space(4.0);
                 }
                 if self.results.is_empty() {
-                    let message = match (self.loaded, self.actions_of.is_some()) {
-                        (false, _) => "Loading applications…",
-                        (true, false) => "No matching applications",
-                        (true, true) => "No matching actions",
+                    let no_windows = self.windows.as_ref().is_none_or(|list| list.rows.is_empty());
+                    let message = match (self.mode, self.loaded, self.actions_of.is_some()) {
+                        (Mode::Windows, ..) if no_windows => "No open windows",
+                        (Mode::Windows, ..) => "No matching windows",
+                        (Mode::Apps, false, _) => "Loading applications…",
+                        (Mode::Apps, true, false) => "No matching applications",
+                        (Mode::Apps, true, true) => "No matching actions",
                     };
                     ui.add_space(12.0);
                     ui.vertical_centered(|ui| {
@@ -528,21 +672,42 @@ impl View for Launcher {
                 }
                 // Each list keeps its own scroll position, so the apps are where they
                 // were when the actions are left, not scrolled down to again.
-                let list = self.actions_of.as_ref().map(|list| list.item);
+                let list = (self.mode, self.actions_of.as_ref().map(|list| list.item));
                 let scrolled =
                     egui::ScrollArea::vertical().id_salt(list).auto_shrink(false).show(ui, |ui| {
                         for (row, &index) in self.results.iter().enumerate() {
-                            let (title, detail, icon) = match &self.actions_of {
-                                Some(list) => (
-                                    &self.items[list.item].actions[index],
-                                    None,
-                                    &self.icons[list.item],
-                                ),
-                                None => {
-                                    let item = &self.items[index];
-                                    (&item.title, item.detail.as_ref(), &self.icons[index])
-                                }
-                            };
+                            let (title, detail, icon): (&str, Option<&str>, _) =
+                                match (&self.windows, &self.actions_of) {
+                                    (Some(windows), _) if self.mode == Mode::Windows => {
+                                        let row = &windows.rows[index];
+                                        let app = row.item.map(|item| &self.items[item]);
+                                        let app_name = app.map(|app| app.title.as_str());
+                                        let app_name =
+                                            app_name.unwrap_or(row.window.app_id.as_str());
+                                        let icon =
+                                            row.item.and_then(|item| self.icons[item].as_ref());
+                                        // The app's name under the title, unless the
+                                        // title says no more than that.
+                                        match row.window.title.as_str() {
+                                            "" => (app_name, None, icon),
+                                            title if title == app_name => (title, None, icon),
+                                            title => (title, Some(app_name), icon),
+                                        }
+                                    }
+                                    (_, Some(list)) => (
+                                        &self.items[list.item].actions[index],
+                                        None,
+                                        self.icons[list.item].as_ref(),
+                                    ),
+                                    _ => {
+                                        let item = &self.items[index];
+                                        (
+                                            &item.title,
+                                            item.detail.as_deref(),
+                                            self.icons[index].as_ref(),
+                                        )
+                                    }
+                                };
                             let (rect, response) = ui.allocate_exact_size(
                                 vec2(ui.available_width(), style.row_height),
                                 CLICK_ONLY,
@@ -633,8 +798,12 @@ impl View for Launcher {
                 self.scroll_offset = scrolled.state.clamped_offset().y;
                 self.scroll_to_selected = false;
             });
-        if back_clicked {
+        if let Some(mode) = mode_clicked {
+            self.set_mode(&ctx, mode);
+        } else if back_clicked {
             self.close_actions(&ctx);
+        } else if let Some(window) = clicked.and_then(|row| self.window_at(row)) {
+            return Flow::Activate(window);
         } else if let Some(row) = actions_clicked {
             self.selected = row;
             self.open_actions(&ctx, row);
@@ -684,6 +853,7 @@ mod tests {
             haystack: Haystack::new(title, []),
             weight: 0.0,
             actions: Vec::new(),
+            app_ids: Vec::new(),
         }
     }
 
@@ -717,10 +887,12 @@ mod tests {
     }
 
     #[test]
-    fn tab_lists_the_actions_of_the_selected_app_and_the_query_filters_them() {
+    fn right_lists_the_actions_of_the_selected_app_and_the_query_filters_them() {
         let mut launcher = browser();
-        let (_, flow) =
-            press(&mut launcher, vec![text("fire"), key(Key::Tab), text("priv"), key(Key::Enter)]);
+        let (_, flow) = press(
+            &mut launcher,
+            vec![text("fire"), key(Key::ArrowRight), text("priv"), key(Key::Enter)],
+        );
         assert_eq!(flow, Flow::Launch);
         assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: Some(1) }));
     }
@@ -751,7 +923,13 @@ mod tests {
         let mut launcher = browser();
         let (_, flow) = press(
             &mut launcher,
-            vec![text("fire"), key(Key::Tab), text("new"), key(Key::Escape), key(Key::Enter)],
+            vec![
+                text("fire"),
+                key(Key::ArrowRight),
+                text("new"),
+                key(Key::Escape),
+                key(Key::Enter),
+            ],
         );
         assert_eq!(flow, Flow::Launch);
         assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
@@ -760,19 +938,98 @@ mod tests {
     #[test]
     fn backspace_in_an_empty_query_goes_back_from_the_actions() {
         let mut launcher = browser();
-        let (_, flow) =
-            press(&mut launcher, vec![text("fire"), key(Key::Tab), key(Key::Backspace), text("x")]);
+        let (_, flow) = press(
+            &mut launcher,
+            vec![text("fire"), key(Key::ArrowRight), key(Key::Backspace), text("x")],
+        );
         assert_eq!(flow, Flow::Continue);
         assert!(launcher.actions_of.is_none());
         assert_eq!(launcher.query, "firex", "back with the cursor at the end of the query");
     }
 
     #[test]
-    fn tab_on_an_app_without_actions_does_nothing() {
+    fn right_on_an_app_without_actions_does_nothing() {
         let mut launcher = browser();
-        let (_, flow) = press(&mut launcher, vec![text("files"), key(Key::Tab), key(Key::Enter)]);
+        let (_, flow) =
+            press(&mut launcher, vec![text("files"), key(Key::ArrowRight), key(Key::Enter)]);
         assert_eq!(flow, Flow::Launch);
         assert_eq!(launcher.chosen(), Some(Choice { item: 0, action: None }));
+    }
+
+    fn key(key: Key) -> egui::Event {
+        key_with(key, Modifiers::NONE)
+    }
+
+    fn key_with(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    fn window(id: u32, title: &str, app_id: &str) -> Window {
+        Window { id: WindowId(id), title: title.into(), app_id: app_id.into() }
+    }
+
+    /// Files (Nautilus) with a window open, and a terminal window of no known app.
+    fn desktop() -> Launcher {
+        let files = Item { app_ids: vec!["org.gnome.Nautilus".into()], ..app("Files") };
+        let mut launcher = Launcher::new(vec![files, app("Firefox")]);
+        launcher.set_windows(vec![
+            window(7, "~/src", "foot"),
+            window(9, "Downloads", "org.gnome.nautilus"),
+        ]);
+        launcher
+    }
+
+    #[test]
+    fn tab_lists_the_open_windows_and_enter_brings_one_up() {
+        let mut launcher = desktop();
+        let (_, flow) = press(&mut launcher, vec![key(Key::Tab), text("src"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Activate(WindowId(7)));
+        assert_eq!(launcher.chosen(), None, "nothing to launch");
+    }
+
+    #[test]
+    fn the_query_is_kept_across_modes() {
+        let mut launcher = desktop();
+        let (_, flow) = press(&mut launcher, vec![text("down"), key(Key::Tab), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Activate(WindowId(9)));
+    }
+
+    #[test]
+    fn a_window_is_found_by_its_apps_name() {
+        let mut launcher = desktop();
+        let (_, flow) = press(&mut launcher, vec![key(Key::Tab), text("files"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Activate(WindowId(9)));
+    }
+
+    #[test]
+    fn shift_tab_and_tab_again_go_back_to_the_apps() {
+        for back in [key_with(Key::Tab, Modifiers::SHIFT), key(Key::Tab)] {
+            let mut launcher = desktop();
+            let (_, flow) =
+                press(&mut launcher, vec![text("fire"), key(Key::Tab), back, key(Key::Enter)]);
+            assert_eq!(flow, Flow::Launch);
+            assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
+        }
+    }
+
+    #[test]
+    fn tab_from_the_actions_lists_the_windows_with_the_apps_query() {
+        let mut launcher = browser();
+        launcher.set_windows(vec![window(3, "Mozilla Firefox", "firefox")]);
+        let (_, flow) = press(
+            &mut launcher,
+            vec![text("fire"), key(Key::ArrowRight), text("x"), key(Key::Tab), key(Key::Enter)],
+        );
+        assert_eq!(launcher.query, "fire");
+        assert_eq!(flow, Flow::Activate(WindowId(3)));
+    }
+
+    #[test]
+    fn without_a_window_list_tab_stays_with_the_apps() {
+        let mut launcher = browser();
+        let (_, flow) = press(&mut launcher, vec![text("fire"), key(Key::Tab), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        assert_eq!(launcher.chosen(), Some(Choice { item: 1, action: None }));
     }
 
     /// Tab or an arrow as the very first key came before the field had its focus lock,
@@ -788,14 +1045,44 @@ mod tests {
         }
     }
 
-    fn key(key: Key) -> egui::Event {
-        egui::Event::Key {
-            key,
-            physical_key: None,
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::NONE,
+    #[test]
+    fn the_selected_window_stays_selected_when_titles_change() {
+        let mut launcher = desktop();
+        let (ctx, _) = press(&mut launcher, vec![key(Key::Tab), key(Key::ArrowDown)]);
+        assert_eq!(launcher.window_at(launcher.selected), Some(WindowId(9)));
+        launcher.set_windows(vec![
+            window(7, "~/src/cherrypicker", "foot"),
+            window(9, "Downloads", "org.gnome.nautilus"),
+        ]);
+        assert_eq!(launcher.window_at(launcher.selected), Some(WindowId(9)));
+        assert_eq!(
+            run_frame(&ctx, &mut launcher, 9.0, vec![key(Key::Enter)]),
+            Flow::Activate(WindowId(9))
+        );
+    }
+
+    #[test]
+    fn windows_listed_before_the_apps_are_read_get_their_apps() {
+        let (release, released) = channel::<()>();
+        let mut launcher = Launcher::loading(move || {
+            let _ = released.recv();
+            vec![Item { app_ids: vec!["org.gnome.Nautilus".into()], ..app("Files") }]
+        });
+        launcher.set_windows(vec![window(9, "Downloads", "org.gnome.Nautilus")]);
+        let ctx = egui::Context::default();
+        launcher.setup(&ctx);
+        release.send(()).expect("the loader waits");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut time = 0.0;
+        while !launcher.loaded {
+            assert!(std::time::Instant::now() < deadline, "the apps never arrived");
+            run_frame(&ctx, &mut launcher, time, Vec::new());
+            std::thread::yield_now();
+            time += 0.01;
         }
+        run_frame(&ctx, &mut launcher, time, vec![key(Key::Tab)]);
+        run_frame(&ctx, &mut launcher, time + 0.1, vec![text("files")]);
+        assert_eq!(launcher.window_at(0), Some(WindowId(9)));
     }
 
     /// The window shows before the apps are read; what is typed meanwhile counts.
@@ -850,7 +1137,7 @@ mod tests {
         let scrolled = launcher.scroll_offset;
         assert!(scrolled > 1000.0, "row 40 is far down: {scrolled}");
 
-        frames(&mut launcher, vec![key(Key::Tab)], 60);
+        frames(&mut launcher, vec![key(Key::ArrowRight)], 60);
         assert!(launcher.actions_of.is_some());
         frames(&mut launcher, vec![key(Key::Escape)], 1);
         assert!(launcher.actions_of.is_none());
@@ -871,6 +1158,7 @@ mod tests {
                 haystack: Haystack::new("app", []),
                 weight: 0.0,
                 actions: Vec::new(),
+                app_ids: Vec::new(),
             })
             .collect();
         let mut launcher = Launcher::new(items);

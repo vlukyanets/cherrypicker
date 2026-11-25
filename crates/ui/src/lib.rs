@@ -1,8 +1,8 @@
 //! Wayland client (layer-shell, outputs, scale), EGL + egui, keyboard (xkb),
 //! text-input-v3 (IME) and AccessKit.
 //!
-//! For now: the layer surface, rendering, keyboard and pointer. IME, AccessKit, icons
-//! and the choice of output come later.
+//! For now: the layer surface, rendering, keyboard, pointer, icons and the list of open
+//! windows. IME, AccessKit and the choice of output come later.
 
 mod clipboard;
 mod fonts;
@@ -13,6 +13,8 @@ mod raster;
 mod scale;
 mod shell;
 mod shm;
+mod windows;
 
 pub use fonts::FontFace;
 pub use shell::{Exit, Flow, ShellError, View, run};
+pub use windows::{Window, WindowId};

@@ -113,13 +113,20 @@ always opens.
 | Up, Down, Ctrl+P, Ctrl+N | move the selection |
 | Page Up, Page Down | move by a page |
 | Ctrl+V, Shift+Insert | paste from the clipboard (line breaks become spaces) |
-| Enter, click | start the selected app |
-| Tab, Right at the end of the query, right click, click on › | list the app's actions |
-| Escape, Shift+Tab, Left at the start of the query, Backspace in an empty query | back from the actions to the apps |
+| Enter, click | start the selected app, or bring up the selected window |
+| Tab, Shift+Tab, click on Apps or Windows | switch between the apps and the open windows |
+| Right at the end of the query, right click, click on › | list the app's actions |
+| Escape, Left at the start of the query, Backspace in an empty query | back from the actions to the apps |
 | Escape | close |
 
 Apps marked with › have actions ("New Private Window" in Firefox, "New Window" in a
 terminal); the query then searches the actions, and Enter starts the selected one.
+
+Tab lists the open windows, with the name and icon of their app; Enter brings the
+selected one up, on whatever workspace it is. The query stays as it was, so `fire` and
+Tab shows whether Firefox is already open. The windows come from the
+wlr-foreign-toplevel-management protocol (niri, Sway, Hyprland, labwc, Wayfire); on
+compositors without it (GNOME, KDE Plasma) there is no window list.
 
 Shortcuts work by key position, so they work the same in any layout.
 

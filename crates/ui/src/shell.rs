@@ -37,6 +37,7 @@ use wayland_protocols::xdg::activation::v1::client::xdg_activation_token_v1::{
     self, XdgActivationTokenV1,
 };
 use wayland_protocols::xdg::activation::v1::client::xdg_activation_v1::XdgActivationV1;
+use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1::ZwlrForeignToplevelManagerV1;
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     Layer, ZwlrLayerShellV1,
 };
@@ -50,6 +51,7 @@ use crate::keys;
 use crate::raster::{self, Canvas, Textures};
 use crate::scale::{BufferScale, Scale};
 use crate::shm::{Buffers, Busy};
+use crate::windows::{Toplevels, Window, WindowId};
 
 /// What the view wants after a frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +62,8 @@ pub enum Flow {
     /// Close the window and hand focus on: an activation token is requested for the
     /// app about to start (see [`Exit::activation_token`]).
     Launch,
+    /// Close the window and bring this open window to the front.
+    Activate(WindowId),
 }
 
 /// How the window ended.
@@ -76,6 +80,12 @@ pub trait View {
     /// Called once with the context before the first frame: styles, options, fonts.
     fn setup(&mut self, ctx: &egui::Context) {
         let _ = ctx;
+    }
+
+    /// The open windows: before the first frame and again whenever they change. Never
+    /// called when the compositor does not list windows.
+    fn set_windows(&mut self, windows: Vec<Window>) {
+        let _ = windows;
     }
 
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow;
@@ -144,6 +154,9 @@ pub fn run(
     // Both or neither: a fractional scale is only usable with a viewport.
     let fractional_manager: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    // Bound before the window is committed: the compositor lists the windows right
+    // away, so they are in by the configure that the first frame waits for.
+    let toplevel_manager: Option<ZwlrForeignToplevelManagerV1> = globals.bind(&qh, 1..=3, ()).ok();
 
     let mut state = State::new(cursor_shape, data_manager);
     state.seat = seat;
@@ -187,6 +200,8 @@ pub fn run(
     let mut textures = Textures::default();
     let ctx = egui::Context::default();
     view.setup(&ctx);
+    // Told even when there are none, so the view knows windows can be listed.
+    state.toplevels.changed = toplevel_manager.is_some();
     // Work on other threads (icon loading) asks egui for a repaint; the waker gets the
     // loop out of `poll`. Delayed repaints (the cursor blink) need no waking: the loop
     // already sleeps until the delay from the frame's output.
@@ -224,6 +239,10 @@ pub fn run(
         }
         if state.closed {
             break;
+        }
+        if std::mem::take(&mut state.toplevels.changed) && toplevel_manager.is_some() {
+            view.set_windows(state.toplevels.windows());
+            state.dirty = true;
         }
         if let Some((w, h)) = state.size.filter(|&(w, h)| w > 0 && h > 0) {
             (logical_w, logical_h) = (w, h);
@@ -266,15 +285,25 @@ pub fn run(
                 // The frame is not drawn; its texture updates are of no use any more.
                 output.textures_delta.clear();
             }
-            if flow == Flow::Exit {
-                break;
-            }
-            if flow == Flow::Launch {
-                // While the window still has focus: the token proves the user asked.
-                exit.activation_token = activation.as_ref().and_then(|activation| {
-                    request_token(&mut queue, &mut state, activation, &surface)
-                });
-                break;
+            match flow {
+                Flow::Continue => {}
+                Flow::Exit => break,
+                Flow::Launch => {
+                    // While the window still has focus: the token proves the user asked.
+                    exit.activation_token = activation.as_ref().and_then(|activation| {
+                        request_token(&mut queue, &mut state, activation, &surface)
+                    });
+                    break;
+                }
+                Flow::Activate(id) => {
+                    if let (Some(seat), Some(handle)) = (&state.seat, state.toplevels.handle(id)) {
+                        handle.activate(seat);
+                        // The launcher exits right after; without waiting, the
+                        // compositor may drop the request along with the connection.
+                        let _ = queue.roundtrip(&mut state);
+                    }
+                    break;
+                }
             }
             textures.set(&output.textures_delta);
             let primitives =
@@ -341,6 +370,9 @@ pub fn run(
     }
     if let Some(fractional) = fractional {
         fractional.destroy();
+    }
+    if let Some(manager) = toplevel_manager {
+        manager.stop();
     }
     layer.destroy();
     surface.destroy();
@@ -475,6 +507,7 @@ pub(crate) struct State {
     repeat_delay: Duration,
     /// The evdev code of the held key and when it repeats next.
     held: Option<(u32, Instant)>,
+    pub(crate) toplevels: Toplevels,
 }
 
 impl State {
@@ -508,6 +541,7 @@ impl State {
             repeat_rate: 25,
             repeat_delay: Duration::from_millis(600),
             held: None,
+            toplevels: Toplevels::default(),
         }
     }
 
