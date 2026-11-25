@@ -28,8 +28,56 @@ pub struct Textures {
 struct Texture {
     width: usize,
     height: usize,
-    pixels: Vec<Color32>,
+    pixels: Pixels,
     filter: TextureFilter,
+}
+
+/// Premultiplied texels. egui's font atlas is white glyph coverage, texels
+/// `(a, a, a, a)`: kept as the alpha alone, it takes a quarter of the memory (egui keeps
+/// its own copy of the atlas as well).
+enum Pixels {
+    White(Vec<u8>),
+    Color(Vec<Color32>),
+}
+
+fn is_white(color: &Color32) -> bool {
+    let alpha = color.a();
+    color.r() == alpha && color.g() == alpha && color.b() == alpha
+}
+
+impl Pixels {
+    fn new(source: &[Color32]) -> Pixels {
+        if source.iter().all(is_white) {
+            Pixels::White(source.iter().map(Color32::a).collect())
+        } else {
+            Pixels::Color(source.to_vec())
+        }
+    }
+
+    fn get(&self, index: usize) -> Color32 {
+        match self {
+            Pixels::White(alphas) => Color32::from_white_alpha(alphas[index]),
+            Pixels::Color(colors) => colors[index],
+        }
+    }
+
+    /// Overwrites the texels from `at` on with `source`.
+    fn write(&mut self, at: usize, source: &[Color32]) {
+        if let Pixels::White(alphas) = self {
+            if source.iter().all(is_white) {
+                for (alpha, color) in alphas[at..at + source.len()].iter_mut().zip(source) {
+                    *alpha = color.a();
+                }
+                return;
+            }
+            *self = Pixels::Color(
+                alphas.iter().map(|&alpha| Color32::from_white_alpha(alpha)).collect(),
+            );
+        }
+        if let Pixels::Color(colors) = self {
+            colors[at..at + source.len()].copy_from_slice(source);
+        }
+    }
 }
 
 impl Textures {
@@ -44,7 +92,7 @@ impl Textures {
                         let texture = Texture {
                             width: source.size[0],
                             height: source.size[1],
-                            pixels: source.pixels.clone(),
+                            pixels: Pixels::new(&source.pixels),
                             filter,
                         };
                         self.map.insert(*id, texture);
@@ -59,8 +107,7 @@ impl Textures {
                             }
                             let count = source.size[0].min(texture.width - x);
                             let to = to_y * texture.width + x;
-                            texture.pixels[to..to + count]
-                                .copy_from_slice(&source.pixels[from..from + count]);
+                            texture.pixels.write(to, &source.pixels[from..from + count]);
                         }
                     }
                 }
@@ -73,6 +120,21 @@ impl Textures {
         for id in &delta.free {
             self.map.remove(id);
         }
+    }
+}
+
+#[cfg(test)]
+impl Textures {
+    /// Bytes the texels of `id` take.
+    fn memory(&self, id: TextureId) -> usize {
+        match &self.map[&id].pixels {
+            Pixels::White(alphas) => alphas.len(),
+            Pixels::Color(colors) => colors.len() * 4,
+        }
+    }
+
+    fn texel(&self, id: TextureId, index: usize) -> Color32 {
+        self.map[&id].pixels.get(index)
     }
 }
 
@@ -256,7 +318,7 @@ impl Texture {
         if self.width == 0 || self.height == 0 {
             return [0.0; 4];
         }
-        let texel = |x: usize, y: usize| rgba(self.pixels[y * self.width + x]);
+        let texel = |x: usize, y: usize| rgba(self.pixels.get(y * self.width + x));
         let (x, y) = (u * self.width as f32, v * self.height as f32);
         match self.filter {
             TextureFilter::Nearest => {
@@ -438,15 +500,51 @@ mod tests {
         ));
         textures.set(&delta);
         delta.clear();
-        let texture = &textures.map[&id];
-        assert_eq!(
-            texture.pixels,
-            [Color32::BLACK, Color32::BLACK, Color32::BLACK, Color32::WHITE]
-        );
+        let texels: Vec<_> = (0..4).map(|index| textures.texel(id, index)).collect();
+        assert_eq!(texels, [Color32::BLACK, Color32::BLACK, Color32::BLACK, Color32::WHITE]);
         delta.free.insert(id);
         textures.free(&delta);
         delta.clear();
         assert!(!textures.map.contains_key(&id));
+    }
+
+    /// egui's font atlas is white with coverage in alpha: a quarter of the memory holds
+    /// it. A colour texel (a colour glyph) turns it into a colour texture.
+    #[test]
+    fn keeps_the_font_atlas_in_one_byte_a_texel() {
+        let mut textures = Textures::default();
+        let atlas = TextureId::Managed(0);
+        let faint = Color32::from_white_alpha(100);
+        let mut delta = TexturesDelta::default();
+        delta.set.entry(atlas).or_default().push(ImageDelta::full(
+            ImageData::Color(Arc::new(ColorImage::new(
+                [3, 1],
+                vec![Color32::TRANSPARENT, faint, Color32::WHITE],
+            ))),
+            TextureOptions::NEAREST,
+        ));
+        delta.set.entry(atlas).or_default().push(ImageDelta::partial(
+            [0, 0],
+            ImageData::Color(Arc::new(ColorImage::filled([1, 1], Color32::WHITE))),
+            TextureOptions::NEAREST,
+        ));
+        textures.set(&delta);
+        delta.clear();
+        assert_eq!(textures.memory(atlas), 3);
+        let texels: Vec<_> = (0..3).map(|index| textures.texel(atlas, index)).collect();
+        assert_eq!(texels, [Color32::WHITE, faint, Color32::WHITE]);
+
+        let red = Color32::from_rgb(255, 0, 0);
+        delta.set.entry(atlas).or_default().push(ImageDelta::partial(
+            [2, 0],
+            ImageData::Color(Arc::new(ColorImage::filled([1, 1], red))),
+            TextureOptions::NEAREST,
+        ));
+        textures.set(&delta);
+        delta.clear();
+        assert_eq!(textures.memory(atlas), 12);
+        let texels: Vec<_> = (0..3).map(|index| textures.texel(atlas, index)).collect();
+        assert_eq!(texels, [Color32::WHITE, faint, red]);
     }
 
     #[test]
