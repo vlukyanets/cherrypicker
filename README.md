@@ -60,6 +60,21 @@ running app shows its window instead of a second copy starting, and one that is 
 running is started by the session bus in its own systemd unit. If the app installs no
 D-Bus service, it is started from its `Exec` line like any other.
 
+## dmenu mode
+
+`cherrypicker --dmenu` shows the lines it reads from stdin and prints the one you pick
+to stdout, for scripts:
+
+```sh
+printf 'Firefox\nFiles\nTerminal\n' | cherrypicker --dmenu --prompt "Open"
+cliphist list | cherrypicker --dmenu | cliphist decode | wl-copy
+```
+
+Shift+Enter, or Enter when no line matches, prints what you typed instead. Escape
+exits with status 1 and prints nothing. The window opens while stdin is still being
+read. A dmenu picker stays out of the launcher's toggle: it does not close an open
+launcher, and the launcher key does not close it.
+
 ## Settings
 
 Optional, in `~/.config/cherrypicker/config.toml` (or under `$XDG_CONFIG_HOME`). Every

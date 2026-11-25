@@ -19,8 +19,10 @@ use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
 use cherrypicker_ui::launcher::{Choice, Item, Launcher, List};
 
+use crate::cli::Command;
 use crate::config::Config;
 
+mod cli;
 mod config;
 mod single;
 
@@ -34,7 +36,66 @@ struct Index {
 type SharedIndex = Arc<LazyLock<Index, Box<dyn FnOnce() -> Index + Send>>>;
 
 fn main() -> ExitCode {
+    let command = match cli::parse(std::env::args().skip(1)) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("cherrypicker: {error}\n\n{}", cli::USAGE);
+            return ExitCode::from(2);
+        }
+    };
     let env = Environment::from_process();
+    match command {
+        Command::Help => {
+            print!("{}", cli::USAGE);
+            ExitCode::SUCCESS
+        }
+        Command::Dmenu { prompt } => dmenu(prompt.as_deref(), &env),
+        Command::Launcher => launcher(env),
+    }
+}
+
+/// Reads `config.toml`; a broken file is reported and the defaults are used, so the
+/// window always opens.
+fn load_config(env: &Environment) -> Config {
+    let Some(home) = env.config_home() else { return Config::default() };
+    let path = config::path(&home);
+    let (config, error) = Config::load(&path);
+    if let Some(error) = error {
+        eprintln!("cherrypicker: {}: {error}\nUsing the default settings.", path.display());
+    }
+    config
+}
+
+/// Picks one of the lines on stdin and prints it: for scripts, like dmenu. Read while
+/// the window opens. Not part of the launcher's open-or-close toggle: a script's picker
+/// neither closes the launcher nor is closed by its key.
+fn dmenu(prompt: Option<&str>, env: &Environment) -> ExitCode {
+    let config = load_config(env);
+    let lines = List::loading("Lines", || {
+        let mut input = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin().lock(), &mut input);
+        cli::dmenu_lines(&input).iter().map(|line| Item::new(line)).collect()
+    })
+    .with_hint(prompt.unwrap_or("Search"))
+    .with_messages("Reading the input…", "No matching lines")
+    .taking_query("Enter returns the text as typed");
+    let mut picker = Launcher::new()
+        .list(lines)
+        .with_style(config.style())
+        .with_fallback_font(config.fallback_font());
+    let (width, height) = config.window_size();
+    if let Err(error) = cherrypicker_ui::run(&mut picker, width, height, None) {
+        eprintln!("cherrypicker: {error}");
+        return ExitCode::FAILURE;
+    }
+    let Some(chosen) = picker.chosen() else { return ExitCode::from(1) };
+    let line = picker.item(chosen).map(|item| item.title.as_str());
+    println!("{}", cli::dmenu_answer(line, &chosen.query, chosen.alternate));
+    ExitCode::SUCCESS
+}
+
+/// The launcher: apps, windows, commands and power actions.
+fn launcher(env: Environment) -> ExitCode {
     // Started while open, the launcher closes: one key binding opens and closes it.
     let instance = match env.runtime_dir().map(|dir| single::claim(&dir)) {
         Some(Ok(single::Instance::ClosedOther)) => return ExitCode::SUCCESS,
@@ -45,17 +106,7 @@ fn main() -> ExitCode {
         }
         None => None,
     };
-    let config = match env.config_home() {
-        Some(home) => {
-            let path = config::path(&home);
-            let (config, error) = Config::load(&path);
-            if let Some(error) = error {
-                eprintln!("cherrypicker: {}: {error}\nUsing the default settings.", path.display());
-            }
-            config
-        }
-        None => Config::default(),
-    };
+    let config = load_config(&env);
     let history_path = env.history_path();
     let index_env = env.clone();
     let index_history_path = history_path.clone();

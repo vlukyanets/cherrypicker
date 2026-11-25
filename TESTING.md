@@ -53,14 +53,18 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    (`pgrep -c nautilus` stays 1); its cgroup is `app-dbus-…` (see `/proc/<pid>/cgroup`).
 8. Running cherrypicker again while it is open closes it, and the second one exits
    too; a third run opens it again. After `pkill -9 cherrypicker` it still opens.
-9. Escape closes the launcher without starting anything. With the launcher open, click
+9. `printf 'one\ntwo\nthree\n' | cherrypicker --dmenu -p Pick` shows the three lines
+   under "Pick"; `tw` and Enter prints `two`, Shift+Enter prints `tw`, Escape prints
+   nothing and `echo $?` says 1. With the launcher open, a dmenu picker opens too and
+   neither closes the other.
+10. Escape closes the launcher without starting anything. With the launcher open, click
    another window: it gets the keyboard (copy a word there with Ctrl+C); click the
    launcher again and Ctrl+V pastes that word.
-10. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
+11. After starting an app, `~/.local/state/cherrypicker/history` has a line for it, and
    the next time it is near the top of the list.
-11. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
+12. With a cold disk cache (`sync; echo 3 | sudo tee /proc/sys/vm/drop_caches`), type
    `fire` and Enter right after starting: the window opens at once, perhaps with
    "Loading applications…", and Firefox starts once the list is read.
-12. While the window is open and idle, even with the mouse over it, the process uses no
+13. While the window is open and idle, even with the mouse over it, the process uses no
    CPU:
    `awk '{print $14+$15}' /proc/$(pgrep -n cherrypicker)/stat` stays the same.
