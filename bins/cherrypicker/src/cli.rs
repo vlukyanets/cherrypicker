@@ -16,10 +16,6 @@ With --dmenu:
   --only-match        pick only from the lines: never print what was typed
                       (also -no-custom, --require-match)
   --password          show dots for what is typed, as for a password
-
-Accepted for scripts written for dmenu, without effect (the look comes from
-config.toml): -i, -b, -f, -l LINES, -m MONITOR, -fn FONT, -nb, -nf, -sb, -sf COLOUR,
--w WINDOW, and --lines, --insensitive.
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +34,9 @@ pub struct Dmenu {
     pub password: bool,
 }
 
-/// dmenu's options for its look and placement; they take a value.
+/// dmenu's options for its look and placement; they take a value. Like `IGNORED`,
+/// accepted so that scripts written for dmenu run, and left out of `USAGE`: they do
+/// nothing here.
 const IGNORED_WITH_VALUE: [&str; 9] =
     ["-l", "--lines", "-m", "-fn", "-nb", "-nf", "-sb", "-sf", "-w"];
 /// dmenu's flags for case-insensitive matching (always so here), the bottom of the
