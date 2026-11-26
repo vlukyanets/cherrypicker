@@ -63,9 +63,13 @@ fn main() -> ExitCode {
 /// (fc-match takes about as long as that); the launcher waits for it before its first
 /// frame. Without one, or when it is not found (said on stderr), the built-in font draws.
 fn find_font(config: &Config) -> impl FnOnce() -> Option<FontFace> + 'static {
-    let search = config.ui.font.clone().map(|name| {
+    let (font, pattern) = (config.ui.font.clone(), config.ui.font_pattern.clone());
+    if font.is_none() && pattern.is_some() {
+        eprintln!("cherrypicker: font_pattern applies to a font; set font in [ui] too");
+    }
+    let search = font.map(|name| {
         std::thread::spawn(move || {
-            cherrypicker_ui::find_font(&name)
+            cherrypicker_ui::find_font(&name, pattern.as_deref())
                 .inspect_err(|error| eprintln!("cherrypicker: {error}; using the built-in font"))
                 .ok()
         })

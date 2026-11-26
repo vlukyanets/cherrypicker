@@ -26,7 +26,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    With `[ui]` `theme = "light"` in the config the panel is light with dark text, the
    search field white; `font_size = 20` makes all the text larger. `font = "Noto Sans"`
    (any family from `fc-list : family`) draws the text in that font from the first
-   frame; a name no font has prints a message and keeps the built-in one.
+   frame; a name no font has prints a message and keeps the built-in one. A font
+   file with `font_pattern`, e.g. `font = "/usr/share/fonts/inter/Inter.ttc"` and
+   `font_pattern = "style=Bold"`, draws that face of the collection.
 2. Typing filters the list; Backspace held down repeats.
 3. Typing in another layout (e.g. Russian) enters that text; Ctrl+A still selects all.
    Ctrl+V pastes text copied elsewhere (try `printf 'fire\nfox' | wl-copy`: it

@@ -13,6 +13,7 @@ wayland-protocols-wlr.workspace = true
 xkbcommon.workspace = true
 resvg.workspace = true
 rustix.workspace = true
+yeslogic-fontconfig-sys.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true

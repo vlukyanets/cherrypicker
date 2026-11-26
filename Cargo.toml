@@ -27,6 +27,8 @@ xkbcommon = { version = "0.9", default-features = false, features = ["wayland"] 
 zbus = { version = "6.4", default-features = false, features = ["default-rt", "proxy"] }
 resvg = { version = "0.50", default-features = false }
 rustix = { version = "1.1.6", features = ["event", "fs", "mm", "pipe"] }
+# Loaded at run time (dlopen), and only for `font_pattern` with a font file.
+yeslogic-fontconfig-sys = { version = "6.0.1", features = ["dlopen"] }
 
 # A launcher is started often and should be small: no symbols, whole-program
 # optimisation, no unwinding (nothing catches panics; a panic ends the launcher).

@@ -22,6 +22,8 @@ otherwise `hicolor`. PNG and SVG icons are shown; XPM and gzipped SVG are not.
 
 - A Wayland compositor with the wlr-layer-shell protocol (niri, Sway, Hyprland, river,
   KDE Plasma, …).
+- fontconfig: `fc-match` finds fonts by name and for characters the built-in fonts
+  lack; libfontconfig picks the face of a font file named in `font` by `font_pattern`.
 - libxkbcommon. No GPU is used: the window is drawn on the CPU, which keeps memory
   around 25 MB.
 - For apps with `Terminal=true`: `xdg-terminal-exec`, or one of kitty, foot, alacritty,
@@ -98,6 +100,9 @@ key has a default; this file lists them all:
 theme = "dark"       # or "light"
 # font = "JetBrains Mono"   # a name as `fc-list : family` shows it, or a font file;
                             # the built-in Hack when unset
+# font_pattern = "style=Medium"   # the face, in fontconfig's syntax (`weight=bold`,
+                            # `style=Light:width=condensed`): added to a name, or
+                            # chosen among the faces of a font file (a .ttc has several)
 font_size = 16       # list titles; the search field and the details scale with it
 # For characters the built-in fonts lack (Chinese, Japanese, Thai, …). When unset,
 # fc-match finds one, only once such a character is on screen.

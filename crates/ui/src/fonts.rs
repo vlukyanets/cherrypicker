@@ -66,15 +66,25 @@ impl FontProvider for FallbackFonts {
 
 /// The face fontconfig has for `name` (`Inter`, `JetBrains Mono:style=Bold`), or
 /// `name` itself when it is a path to a font file; checked to be a font egui can load.
-/// The error says what to do. Takes as long as starting fc-match, about 10–20 ms: call
-/// it off the startup path.
-pub fn find(name: &str) -> Result<FontFace, String> {
+/// `pattern` is fontconfig's properties for the face (`style=Medium`,
+/// `weight=semibold:width=condensed`): added to the name, or matched against the faces
+/// of the file, which is the only font fontconfig is shown. The error says what to do.
+/// Takes as long as starting fc-match, about 10–20 ms: call it off the startup path.
+pub fn find(name: &str, pattern: Option<&str>) -> Result<FontFace, String> {
+    let pattern = pattern.map(|pattern| pattern.trim().trim_start_matches(':'));
     let face = if name.contains('/') {
-        (PathBuf::from(name), 0)
+        match pattern {
+            Some(pattern) => match_in_file(Path::new(name), pattern)?,
+            None => (PathBuf::from(name), 0),
+        }
     } else {
+        let query = match pattern {
+            Some(pattern) => format!("{name}:{pattern}"),
+            None => name.to_string(),
+        };
         let output = std::process::Command::new("fc-match")
             .arg("--format=%{family}\\n%{file}\\n%{index}")
-            .arg(name)
+            .arg(&query)
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .output()
@@ -84,12 +94,80 @@ pub fn find(name: &str) -> Result<FontFace, String> {
             format!("no installed font is called {name:?}; `fc-list : family` lists them")
         })?
     };
+    checked(face)
+}
+
+/// `face` when egui can draw it.
+fn checked(face: FontFace) -> Result<FontFace, String> {
+    // fontconfig numbers the named instances of a variable font (Medium, Bold) from
+    // 1 << 16; egui draws a variable font at its default instance only.
+    if face.1 > 0xffff {
+        return Err(format!(
+            "{} is a variable font, drawn only in its default style; for another style \
+             choose a font file with that style alone",
+            face.0.display()
+        ));
+    }
     let data = map_file(&face.0)
         .ok_or_else(|| format!("cannot read the font file {}", face.0.display()))?;
     if !loadable((*data).as_ref(), face.1) {
         return Err(format!("{} is not a font file (TTF, OTF or TTC)", face.0.display()));
     }
     Ok(face)
+}
+
+/// The face of the font file at `path` that fontconfig matches `pattern` with, the file
+/// being the only font it knows of. libfontconfig is loaded for this and unloaded after:
+/// nothing else needs it, so a launcher without `font_pattern` never loads it.
+fn match_in_file(path: &Path, pattern: &str) -> Result<FontFace, String> {
+    use fontconfig_sys as fc;
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let file = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| format!("the font file name {} has a zero byte", path.display()))?;
+    let syntax = "fontconfig's syntax (`style=Medium`, `weight=bold:slant=italic`)";
+    let text = CString::new(format!(":{pattern}"))
+        .map_err(|_| format!("font_pattern {pattern:?} is not in {syntax}"))?;
+    // SAFETY: loading libfontconfig runs its initialisers, which do nothing else.
+    let lib = unsafe { fc::Fc::open("libfontconfig.so.1") }
+        .map_err(|error| format!("cannot load libfontconfig for font_pattern: {error}"))?;
+    // SAFETY: every pointer passed is one fontconfig returned and not yet freed (or a
+    // C string that outlives the call); each object is freed once, by its guard.
+    unsafe {
+        let config = Owned::new((lib.FcConfigCreate)(), *lib.FcConfigDestroy)
+            .ok_or("fontconfig cannot start")?;
+        if (lib.FcConfigAppFontAddFile)(config.0, file.as_ptr().cast()) == 0 {
+            return Err(format!("{} is not a font file (TTF, OTF or TTC)", path.display()));
+        }
+        let wanted = Owned::new((lib.FcNameParse)(text.as_ptr().cast()), *lib.FcPatternDestroy)
+            .ok_or_else(|| format!("font_pattern {pattern:?} is not in {syntax}"))?;
+        (lib.FcConfigSubstitute)(config.0, wanted.0, fc::FcMatchPattern);
+        (lib.FcDefaultSubstitute)(wanted.0);
+        let mut result = fc::FcResultNoMatch;
+        let found =
+            Owned::new((lib.FcFontMatch)(config.0, wanted.0, &mut result), *lib.FcPatternDestroy)
+                .ok_or_else(|| format!("{} has no font fontconfig can use", path.display()))?;
+        let mut index = 0;
+        (lib.FcPatternGetInteger)(found.0, fc::constants::FC_INDEX.as_ptr(), 0, &mut index);
+        Ok((path.to_path_buf(), u32::try_from(index).unwrap_or(0)))
+    }
+}
+
+/// A fontconfig object, freed when dropped.
+struct Owned<T>(*mut T, unsafe extern "C" fn(*mut T));
+
+impl<T> Owned<T> {
+    fn new(pointer: *mut T, free: unsafe extern "C" fn(*mut T)) -> Option<Owned<T>> {
+        (!pointer.is_null()).then_some(Owned(pointer, free))
+    }
+}
+
+impl<T> Drop for Owned<T> {
+    fn drop(&mut self) {
+        // SAFETY: the pointer came from fontconfig, non-null, and is freed only here.
+        unsafe { (self.1)(self.0) }
+    }
 }
 
 /// The face in fc-match's answer (families, file and index, a line each) when one of
@@ -247,13 +325,64 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let font = dir.path().join("My Font.ttf");
         std::fs::write(&font, hack()).expect("write file");
-        assert_eq!(find(font.to_str().expect("utf-8")), Ok((font.clone(), 0)));
+        assert_eq!(find(font.to_str().expect("utf-8"), None), Ok((font.clone(), 0)));
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, b"not really a font").expect("write file");
         assert!(
-            find(text.to_str().expect("utf-8")).is_err_and(|error| error.contains("not a font"))
+            find(text.to_str().expect("utf-8"), None)
+                .is_err_and(|error| error.contains("not a font"))
         );
-        assert!(find("/no/such/font.ttf").is_err());
+        assert!(find("/no/such/font.ttf", None).is_err());
+    }
+
+    /// A font collection of Hack (Regular) and Ubuntu Light, both from egui.
+    fn collection() -> Vec<u8> {
+        let fonts = egui::FontDefinitions::default().font_data;
+        let faces = [fonts["Hack"].bytes(), fonts["Ubuntu-Light"].bytes()];
+        let mut data = b"ttcf\0\x01\0\0\0\0\0\x02".to_vec();
+        let header = data.len() + 4 * faces.len();
+        data.resize(header, 0);
+        for (number, face) in faces.into_iter().enumerate() {
+            data.resize(data.len().next_multiple_of(4), 0);
+            let start = data.len();
+            data[12 + 4 * number..16 + 4 * number].copy_from_slice(&(start as u32).to_be_bytes());
+            data.extend_from_slice(face);
+            // The table offsets count from the start of the file, not of the face.
+            let tables = u16::from_be_bytes([face[4], face[5]]) as usize;
+            for table in 0..tables {
+                let at = start + 12 + 16 * table + 8;
+                let offset = u32::from_be_bytes(data[at..at + 4].try_into().expect("4 bytes"));
+                data[at..at + 4].copy_from_slice(&(offset + start as u32).to_be_bytes());
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn picks_the_face_of_a_font_file_its_pattern_asks_for() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("Two.ttc");
+        std::fs::write(&path, collection()).expect("write file");
+        let file = path.to_str().expect("utf-8");
+        assert_eq!(find(file, None), Ok((path.clone(), 0)));
+        assert_eq!(find(file, Some("weight=light")), Ok((path.clone(), 1)));
+        assert_eq!(find(file, Some(":style=Light")), Ok((path.clone(), 1)));
+        assert_eq!(find(file, Some("style=Regular")), Ok((path.clone(), 0)));
+        let error = find(file, Some("weight=abc")).expect_err("not fontconfig's");
+        assert!(error.contains("fontconfig's syntax"), "{error}");
+        let text = dir.path().join("notes.txt");
+        std::fs::write(&text, b"not really a font").expect("write file");
+        let error = find(text.to_str().expect("utf-8"), Some("style=Light")).expect_err("text");
+        assert!(error.contains("not a font"), "{error}");
+    }
+
+    #[test]
+    fn says_a_style_of_a_variable_font_cannot_be_drawn() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let font = dir.path().join("Variable.ttf");
+        std::fs::write(&font, hack()).expect("write file");
+        let error = checked((font, 5 << 16)).expect_err("a named instance");
+        assert!(error.contains("variable font"), "{error}");
     }
 
     #[test]
