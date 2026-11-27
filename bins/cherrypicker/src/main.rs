@@ -55,7 +55,7 @@ fn main() -> ExitCode {
             println!("cherrypicker {}", env!("CARGO_PKG_VERSION"));
             ExitCode::SUCCESS
         }
-        Command::Launcher => launcher(env),
+        Command::Launcher(tab) => launcher(env, tab),
     }
 }
 
@@ -149,7 +149,7 @@ fn dmenu(options: &cli::Dmenu, env: &Environment) -> ExitCode {
 }
 
 /// The launcher: apps, windows, commands and power actions.
-fn launcher(env: Environment) -> ExitCode {
+fn launcher(env: Environment, tab: Option<cli::Tab>) -> ExitCode {
     // Started while open, the launcher closes: one key binding opens and closes it.
     let instance = match env.runtime_dir().map(|dir| single::claim(&dir)) {
         Some(Ok(single::Instance::ClosedOther)) => return ExitCode::SUCCESS,
@@ -232,11 +232,14 @@ fn launcher(env: Environment) -> ExitCode {
         actions.iter().map(find).collect()
     });
     // The list indexes below follow this order.
-    let mut launcher = Launcher::new()
-        .list(apps)
-        .windows()
-        .list(commands)
-        .list(power)
+    let launcher = Launcher::new().list(apps).windows().list(commands).list(power);
+    let launcher = match tab {
+        None | Some(cli::Tab::Apps) => launcher,
+        Some(cli::Tab::Windows) => launcher.starting_on_windows(),
+        Some(cli::Tab::Commands) => launcher.starting_on_list(COMMANDS),
+        Some(cli::Tab::Power) => launcher.starting_on_list(POWER),
+    };
+    let mut launcher = launcher
         .with_style(config.style())
         .with_fallback_font(config.fallback_font())
         .with_font(find_font(&config));

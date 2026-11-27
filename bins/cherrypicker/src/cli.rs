@@ -1,9 +1,10 @@
 //! The command line: the launcher by default, or a dmenu-style picker for scripts.
 
 pub const USAGE: &str = "\
-Usage: cherrypicker [--dmenu [OPTION]...]
+Usage: cherrypicker [--tab TAB | --dmenu [OPTION]...]
 
   (no options)        open the launcher; run again to close it
+  --tab TAB           open the launcher on a tab: apps, windows, commands or power
   -d, --dmenu         pick one of the lines read from stdin and print it to stdout;
                       exit status 1 when closed without picking
   -v, --version       print the version
@@ -21,10 +22,34 @@ With --dmenu:
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Launcher,
+    /// The launcher, on this tab or the first.
+    Launcher(Option<Tab>),
     Dmenu(Dmenu),
     Version,
     Help,
+}
+
+/// The launcher's tabs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Tab {
+    Apps,
+    Windows,
+    Commands,
+    Power,
+}
+
+impl Tab {
+    fn parse(name: &str) -> Result<Tab, String> {
+        match name.to_ascii_lowercase().as_str() {
+            "apps" => Ok(Tab::Apps),
+            "windows" => Ok(Tab::Windows),
+            "commands" => Ok(Tab::Commands),
+            "power" => Ok(Tab::Power),
+            _ => Err(format!(
+                "there is no tab {name:?}; the tabs are apps, windows, commands, power"
+            )),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -49,6 +74,7 @@ const IGNORED: [&str; 3] = ["-i", "--insensitive", "-f"];
 /// Reads the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
     let mut dmenu = false;
+    let mut tab = None;
     let mut options = Dmenu::default();
     // The first option given that needs --dmenu, to name it if --dmenu is missing.
     let mut dmenu_option: Option<String> = None;
@@ -69,6 +95,10 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
                 dmenu = true;
                 continue;
             }
+            "--tab" => {
+                tab = Some(Tab::parse(&value()?)?);
+                continue;
+            }
             "-h" | "--help" => return Ok(Command::Help),
             "-v" | "--version" => return Ok(Command::Version),
             "-p" | "--prompt" => options.prompt = Some(value()?),
@@ -84,8 +114,9 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
         dmenu_option.get_or_insert_with(|| name.to_string());
     }
     match (dmenu, dmenu_option) {
+        (true, _) if tab.is_some() => Err("--tab is for the launcher, not --dmenu".into()),
         (true, _) => Ok(Command::Dmenu(options)),
-        (false, None) => Ok(Command::Launcher),
+        (false, None) => Ok(Command::Launcher(tab)),
         (false, Some(option)) => Err(format!("{option} works only with --dmenu")),
     }
 }
@@ -131,7 +162,9 @@ mod tests {
 
     #[test]
     fn reads_the_options() {
-        assert_eq!(parse_args(&[]), Ok(Command::Launcher));
+        assert_eq!(parse_args(&[]), Ok(Command::Launcher(None)));
+        assert_eq!(parse_args(&["--tab", "power"]), Ok(Command::Launcher(Some(Tab::Power))));
+        assert_eq!(parse_args(&["--tab=Windows"]), Ok(Command::Launcher(Some(Tab::Windows))));
         assert_eq!(parse_args(&["--dmenu"]), Ok(Command::Dmenu(Dmenu::default())));
         let prompt = Some("Pick one".to_string());
         let picker = Dmenu { prompt, ..Dmenu::default() };
@@ -194,6 +227,11 @@ mod tests {
         assert_eq!(parse_args(&["--frobnicate"]), Err("unknown option --frobnicate".into()));
         assert_eq!(parse_args(&["-p", "x"]), Err("-p works only with --dmenu".into()));
         assert_eq!(parse_args(&["--index"]), Err("--index works only with --dmenu".into()));
+        let no_tab = "there is no tab \"clock\"; the tabs are apps, windows, commands, power";
+        assert_eq!(parse_args(&["--tab", "clock"]), Err(no_tab.into()));
+        assert_eq!(parse_args(&["--tab"]), Err("--tab needs a value after it".into()));
+        let dmenu = Err("--tab is for the launcher, not --dmenu".into());
+        assert_eq!(parse_args(&["--dmenu", "--tab", "apps"]), dmenu);
     }
 
     #[test]

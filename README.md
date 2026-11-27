@@ -44,6 +44,15 @@ binds {
 }
 ```
 
+`cherrypicker --tab power` opens it on the Power tab (or `windows`, `commands`,
+`apps`), for a key of its own:
+
+```kdl
+binds {
+    Mod+Shift+E { spawn "/path/to/cherrypicker" "--tab" "power"; }
+}
+```
+
 Pressing the key again closes the launcher: a new cherrypicker closes the open one
 and exits. They find each other through `cherrypicker.lock` and `cherrypicker.sock` in
 `$XDG_RUNTIME_DIR`; there is no daemon.

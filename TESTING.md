@@ -66,6 +66,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    (`pgrep -c nautilus` stays 1); its cgroup is `app-dbus-…` (see `/proc/<pid>/cgroup`).
 8. Running cherrypicker again while it is open closes it, and the second one exits
    too; a third run opens it again. After `pkill -9 cherrypicker` it still opens.
+   `cherrypicker --tab power` opens on the Power tab, `--tab windows` on the windows
+   (on GNOME and KDE, which do not list them, on the apps); Tab goes on from there,
+   and the windows have their apps' names and icons.
 9. `printf 'one\ntwo\nthree\n' | cherrypicker --dmenu -p Pick` shows the three lines
    under "Pick"; `tw` and Enter prints `two`, Shift+Enter prints `tw`, Escape prints
    nothing and `echo $?` says 1. With the launcher open, a dmenu picker opens too and

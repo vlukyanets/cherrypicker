@@ -171,9 +171,9 @@ impl List {
         self.loaded = true;
     }
 
-    /// Starts reading the items if that has not started yet, and waits a moment for them.
-    /// True when they arrived in that moment.
-    fn start_loading(&mut self, ctx: &egui::Context) -> bool {
+    /// Starts reading the items if that has not started yet, and waits up to `wait` for
+    /// them. True when they arrived in that time.
+    fn start_loading(&mut self, ctx: &egui::Context, wait: std::time::Duration) -> bool {
         let Some(load) = self.loader.take() else { return false };
         let (sender, receiver) = channel();
         // The loader is handed over only once the thread runs, so it is still here to
@@ -191,7 +191,7 @@ impl List {
             return true;
         }
         let _ = job_sender.send(load);
-        match receiver.recv_timeout(FIRST_FRAME_WAIT) {
+        match receiver.recv_timeout(wait) {
             Ok(items) => {
                 self.set_items(items);
                 true
@@ -467,6 +467,24 @@ impl Launcher {
         self
     }
 
+    /// Opens on the tab of list `index` (in the order the lists were added) instead of
+    /// the first tab. Called after the tabs are added.
+    pub fn starting_on_list(mut self, index: usize) -> Launcher {
+        if index < self.lists.len() {
+            self.tab = Tab::List(index);
+        }
+        self
+    }
+
+    /// Opens on the open windows, or on the first tab when the compositor does not list
+    /// them. Called after the tabs are added.
+    pub fn starting_on_windows(mut self) -> Launcher {
+        if self.tabs.contains(&Tab::Windows) {
+            self.tab = Tab::Windows;
+        }
+        self
+    }
+
     /// The font for characters the built-in fonts lack; `fc-match` finds one when
     /// this is not set.
     pub fn with_fallback_font(mut self, face: Option<FontFace>) -> Launcher {
@@ -600,7 +618,7 @@ impl Launcher {
             self.tab = tab;
             self.pick_when_loaded = None;
             if let Tab::List(index) = tab {
-                self.lists[index].start_loading(ctx);
+                self.lists[index].start_loading(ctx, FIRST_FRAME_WAIT);
             }
             self.refilter();
             self.cursor_to_end(ctx);
@@ -799,10 +817,20 @@ impl View for Launcher {
         if let Some(face) = self.font.take().and_then(|find| find()) {
             fonts::install(ctx, &face);
         }
-        if let Tab::List(index) = self.tab
-            && let Some(list) = self.lists.get_mut(index)
-            && list.start_loading(ctx)
-        {
+        // The first tab's list is read too when the launcher opens on another: the
+        // windows take their apps' names and icons from it, and Tab gets back to it.
+        // Not shown, it is not waited for; it reads while the shown one is waited for.
+        let first = self.tabs.first().copied().filter(|&first| first != self.tab);
+        let background = first.map(|first| (first, std::time::Duration::ZERO));
+        let mut arrived = false;
+        for (tab, wait) in background.into_iter().chain([(self.tab, FIRST_FRAME_WAIT)]) {
+            if let Tab::List(index) = tab
+                && let Some(list) = self.lists.get_mut(index)
+            {
+                arrived |= list.start_loading(ctx, wait);
+            }
+        }
+        if arrived {
             self.items_changed();
         }
     }
@@ -810,6 +838,13 @@ impl View for Launcher {
     fn ui(&mut self, ui: &mut egui::Ui) -> Flow {
         let style = self.style;
         let ctx = ui.ctx().clone();
+        // The windows are told before the first frame when the compositor lists them.
+        if self.tab == Tab::Windows
+            && self.windows.is_none()
+            && let Some(&first) = self.tabs.first()
+        {
+            self.set_tab(&ctx, first);
+        }
         let mut arrived = false;
         for (index, list) in self.lists.iter_mut().enumerate() {
             arrived |= list.receive();
@@ -1385,6 +1420,36 @@ mod tests {
             run_frame(&ctx, &mut launcher, frame as f64 * 0.1, vec![key(Key::Tab)]);
         }
         assert_eq!(seen, [Tab::List(0), Tab::Windows, Tab::List(1), Tab::List(0)]);
+    }
+
+    #[test]
+    fn opens_on_the_tab_asked_for_and_still_reads_the_first_list() {
+        let (read, was_read) = channel::<()>();
+        let mut launcher = Launcher::new()
+            .list(List::loading("Apps", move || {
+                let _ = read.send(());
+                vec![app("Files")]
+            }))
+            .list(commands(&["ls", "ping"]))
+            .starting_on_list(1);
+        let (_, flow) = press(&mut launcher, vec![text("pi"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch);
+        let choice = launcher.chosen().expect("picked");
+        assert_eq!((choice.list, choice.item), (1, Some(1)));
+        // The windows take their apps' names and icons from the first list.
+        was_read.recv_timeout(std::time::Duration::from_secs(5)).expect("the apps are read");
+    }
+
+    #[test]
+    fn opens_on_the_windows_only_when_the_compositor_lists_them() {
+        let mut launcher = desktop().starting_on_windows();
+        let (_, flow) = press(&mut launcher, vec![text("src"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Activate(WindowId(7)));
+
+        let mut launcher = browser().starting_on_windows();
+        let (_, flow) = press(&mut launcher, vec![text("fire"), key(Key::Enter)]);
+        assert_eq!(flow, Flow::Launch, "no window list: the apps instead");
+        assert_eq!(picked(&launcher), Some((1, None)));
     }
 
     #[test]
