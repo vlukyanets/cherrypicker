@@ -85,8 +85,9 @@ Options for scripts, as fuzzel and rofi have them:
 | `--index` | prints the number of the picked line in the input (from 0), or -1 for typed text |
 | `--only-match` (`-no-custom`, `--require-match`) | picks only from the lines; what you type alone is never printed |
 | `--password` | shows dots for what you type: `cherrypicker --dmenu --password -p Passphrase </dev/null` |
+| `-b` | opens at the bottom of the screen, as dmenu does |
 
-dmenu's options for its look and placement (`-i`, `-b`, `-f`, `-l`, `-m`, `-fn`, `-nb`,
+dmenu's other options for its look and placement (`-i`, `-f`, `-l`, `-m`, `-fn`, `-nb`,
 `-nf`, `-sb`, `-sf`, `-w`) are accepted and do nothing, so scripts written for dmenu
 run unchanged; the look comes from the settings below.
 
@@ -124,6 +125,9 @@ fallback_font_index = 0   # the face inside a .ttc collection
 width = 640
 height = 440
 corner_radius = 14
+position = "center"   # or top, bottom, left, right, top-left, top-right, bottom-left,
+                      # bottom-right; panels keep their room
+margin = 0            # the distance from the screen edges it keeps to
 
 [list]
 row_height = 48

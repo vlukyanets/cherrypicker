@@ -31,7 +31,9 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    `font_pattern = "style=Bold"`, draws that face of the collection; so does
    `font_index` with the number `fc-query -f '%{index} %{style}\n'` gives it. A font
    copied to `~/.local/share/fonts` and named as `font = "~/.local/share/fonts/…"`
-   is found.
+   is found. With `[window]` `position = "top"` and `margin = 40` the panel opens at the
+   top, 40 pixels below a top bar (not over it); `"bottom-right"` puts it in that
+   corner.
 2. Typing filters the list; Backspace held down repeats.
 3. Typing in another layout (e.g. Russian) enters that text; Ctrl+A still selects all.
    Ctrl+V pastes text copied elsewhere (try `printf 'fire\nfox' | wl-copy`: it
@@ -68,7 +70,8 @@ The window needs a real compositor. Run `cargo run --release` from a terminal an
    under "Pick"; `tw` and Enter prints `two`, Shift+Enter prints `tw`, Escape prints
    nothing and `echo $?` says 1. With the launcher open, a dmenu picker opens too and
    neither closes the other. With `--index`, `tw` and Enter prints `1`; with
-   `--only-match`, Enter on `xyz` does nothing; with `--password`, the field shows dots.
+   `--only-match`, Enter on `xyz` does nothing; with `--password`, the field shows dots;
+   with `-b`, the picker opens at the bottom of the screen.
    `dmenu`-style options (`-i -l 10 -nb '#222'`) are taken without complaint.
 10. Escape closes the launcher without starting anything. With the launcher open, click
    another window: it gets the keyboard (copy a word there with Ctrl+C); click the

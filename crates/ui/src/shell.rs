@@ -42,7 +42,7 @@ use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_shell_v1::{
     Layer, ZwlrLayerShellV1,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::zwlr_layer_surface_v1::{
-    self, KeyboardInteractivity, ZwlrLayerSurfaceV1,
+    self, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1,
 };
 use xkbcommon::xkb;
 
@@ -123,16 +123,59 @@ const BTN_LEFT: u32 = 0x110;
 const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
-/// Shows `view` in a centred overlay of `width` × `height` logical pixels with the
-/// keyboard, until the view returns [`Flow::Exit`] or [`Flow::Launch`], the compositor
-/// closes it, or `close_when_readable` becomes readable (another launcher asks this one
-/// to close, say).
+/// Where on the screen the window goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Position {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
+}
+
+impl Position {
+    /// The screen edges the window keeps to; the compositor centres it between the
+    /// others.
+    fn anchor(self) -> Anchor {
+        match self {
+            Position::Center => Anchor::empty(),
+            Position::Top => Anchor::Top,
+            Position::Bottom => Anchor::Bottom,
+            Position::Left => Anchor::Left,
+            Position::Right => Anchor::Right,
+            Position::TopLeft => Anchor::Top | Anchor::Left,
+            Position::TopRight => Anchor::Top | Anchor::Right,
+            Position::BottomLeft => Anchor::Bottom | Anchor::Left,
+            Position::BottomRight => Anchor::Bottom | Anchor::Right,
+        }
+    }
+}
+
+/// The window's size and place, in logical pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Placement {
+    pub width: u32,
+    pub height: u32,
+    pub position: Position,
+    /// The distance from the screen edges the window keeps to (none in the centre).
+    pub margin: u32,
+}
+
+/// Shows `view` in an overlay placed as `placement` says, with the keyboard, until the
+/// view returns [`Flow::Exit`] or [`Flow::Launch`], the compositor closes it, or
+/// `close_when_readable` becomes readable (another launcher asks this one to close,
+/// say).
 pub fn run(
     view: &mut dyn View,
-    width: u32,
-    height: u32,
+    placement: Placement,
     close_when_readable: Option<BorrowedFd<'_>>,
 ) -> Result<Exit, ShellError> {
+    let Placement { width, height, position, margin } = placement;
     let conn = Connection::connect_to_env()
         .map_err(|e| ShellError::new("connect to the Wayland compositor", e))?;
     let (globals, mut queue) = registry_queue_init::<State>(&conn)
@@ -177,6 +220,10 @@ pub fn run(
         (),
     );
     layer.set_size(width, height);
+    // Panels keep their room: the compositor moves the window off their exclusive zones.
+    layer.set_anchor(position.anchor());
+    let margin = i32::try_from(margin).unwrap_or(i32::MAX);
+    layer.set_margin(margin, margin, margin, margin);
     // On demand: the launcher has the keyboard while it is focused and gives it up when
     // another window is clicked (to copy something there, say), instead of taking every
     // key from every window. Before layer-shell version 4 only the exclusive grab exists.
@@ -944,6 +991,14 @@ impl Dispatch<WlPointer, ()> for State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_corner_keeps_to_two_edges_and_the_centre_to_none() {
+        assert_eq!(Position::Center.anchor(), Anchor::empty());
+        assert_eq!(Position::Bottom.anchor(), Anchor::Bottom);
+        assert_eq!(Position::TopRight.anchor(), Anchor::Top | Anchor::Right);
+        assert_eq!(Position::BottomLeft.anchor(), Anchor::Bottom | Anchor::Left);
+    }
 
     #[test]
     fn wheel_notches_win_over_pixels() {

@@ -16,6 +16,7 @@ With --dmenu:
   --only-match        pick only from the lines: never print what was typed
                       (also -no-custom, --require-match)
   --password          show dots for what is typed, as for a password
+  -b                  open at the bottom of the screen, as dmenu does
 ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,6 +33,8 @@ pub struct Dmenu {
     pub index: bool,
     pub only_match: bool,
     pub password: bool,
+    /// At the bottom of the screen, whatever the config says.
+    pub bottom: bool,
 }
 
 /// dmenu's options for its look and placement; they take a value. Like `IGNORED`,
@@ -39,9 +42,9 @@ pub struct Dmenu {
 /// nothing here.
 const IGNORED_WITH_VALUE: [&str; 9] =
     ["-l", "--lines", "-m", "-fn", "-nb", "-nf", "-sb", "-sf", "-w"];
-/// dmenu's flags for case-insensitive matching (always so here), the bottom of the
-/// screen and grabbing the keyboard (a layer shell window gets it as it opens).
-const IGNORED: [&str; 4] = ["-i", "--insensitive", "-b", "-f"];
+/// dmenu's flags for case-insensitive matching (always so here) and grabbing the
+/// keyboard (a layer shell window gets it as it opens).
+const IGNORED: [&str; 3] = ["-i", "--insensitive", "-f"];
 
 /// Reads the arguments after the program name.
 pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
@@ -73,6 +76,7 @@ pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, String> 
             "--only-match" | "--require-match" | "-no-custom" => options.only_match = true,
             // fuzzel's --password=CHARACTER: the field shows dots whatever it says.
             "--password" | "-password" => options.password = true,
+            "-b" => options.bottom = true,
             name if IGNORED_WITH_VALUE.contains(&name) => drop(value()?),
             name if IGNORED.contains(&name) => {}
             _ => return Err(format!("unknown option {arg}")),
@@ -140,7 +144,7 @@ mod tests {
 
     #[test]
     fn reads_the_options_of_fuzzel_and_rofi() {
-        let picker = Dmenu { index: true, only_match: true, password: true, prompt: None };
+        let picker = Dmenu { index: true, only_match: true, password: true, ..Dmenu::default() };
         let args = ["--dmenu", "--index", "--only-match", "--password"];
         assert_eq!(parse_args(&args), Ok(Command::Dmenu(picker.clone())));
         let args = ["--dmenu", "--index", "-no-custom", "--password=*"];
@@ -176,7 +180,7 @@ mod tests {
             "Run:",
         ];
         assert!(parse_args(&args).is_err(), "-dmenu is rofi's spelling; not taken");
-        let picker = Dmenu { prompt: Some("Run:".to_string()), ..Dmenu::default() };
+        let picker = Dmenu { prompt: Some("Run:".to_string()), bottom: true, ..Dmenu::default() };
         assert_eq!(parse_args(&args[1..]).map(|_| ()), Err("-i works only with --dmenu".into()));
         let mut with_dmenu = vec!["--dmenu"];
         with_dmenu.extend(&args[1..]);

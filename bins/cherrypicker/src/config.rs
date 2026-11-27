@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use cherrypicker_launch::power::PowerAction;
 use cherrypicker_ui::launcher::Style;
+use cherrypicker_ui::{self as ui, Placement};
 use egui::Color32;
 use serde::Deserialize;
 
@@ -62,6 +63,25 @@ pub struct Window {
     pub width: u32,
     pub height: u32,
     pub corner_radius: u8,
+    pub position: Position,
+    /// The distance from the screen edges the window keeps to; none in the centre.
+    pub margin: u32,
+}
+
+/// Where on the screen the window goes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Position {
+    #[default]
+    Center,
+    Top,
+    Bottom,
+    Left,
+    Right,
+    TopLeft,
+    TopRight,
+    BottomLeft,
+    BottomRight,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -164,7 +184,13 @@ impl Default for Ui {
 
 impl Default for Window {
     fn default() -> Window {
-        Window { width: 640, height: 440, corner_radius: Style::default().corner_radius }
+        Window {
+            width: 640,
+            height: 440,
+            corner_radius: Style::default().corner_radius,
+            position: Position::Center,
+            margin: 0,
+        }
     }
 }
 
@@ -218,6 +244,23 @@ impl Config {
     /// The window size, never smaller than what fits the search field and a few rows.
     pub fn window_size(&self) -> (u32, u32) {
         (self.window.width.max(240), self.window.height.max(160))
+    }
+
+    /// The window's size and place.
+    pub fn placement(&self) -> Placement {
+        let (width, height) = self.window_size();
+        let position = match self.window.position {
+            Position::Center => ui::Position::Center,
+            Position::Top => ui::Position::Top,
+            Position::Bottom => ui::Position::Bottom,
+            Position::Left => ui::Position::Left,
+            Position::Right => ui::Position::Right,
+            Position::TopLeft => ui::Position::TopLeft,
+            Position::TopRight => ui::Position::TopRight,
+            Position::BottomLeft => ui::Position::BottomLeft,
+            Position::BottomRight => ui::Position::BottomRight,
+        };
+        Placement { width, height, position, margin: self.window.margin }
     }
 
     /// The style, with sizes kept in a range that can still be drawn.
@@ -308,6 +351,8 @@ mod tests {
             width = 800
             height = 500
             corner_radius = 0
+            position = "top-right"
+            margin = 24
 
             [list]
             row_height = 56
@@ -327,6 +372,8 @@ mod tests {
         )
         .expect("valid config");
         assert_eq!(config.window_size(), (800, 500));
+        let placement = config.placement();
+        assert_eq!((placement.position, placement.margin), (ui::Position::TopRight, 24));
         let style = config.style();
         assert_eq!(style.title_size, 18.0);
         assert_eq!((style.query_size, style.detail_size), (22.5, 14.625));

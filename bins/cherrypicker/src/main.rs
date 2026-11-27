@@ -18,7 +18,7 @@ use cherrypicker_launch::{LaunchError, Launched, Scope};
 use cherrypicker_match::Haystack;
 use cherrypicker_match::frecency::History;
 use cherrypicker_ui::launcher::{Choice, Item, Launcher, List};
-use cherrypicker_ui::{Face, FontFace};
+use cherrypicker_ui::{Face, FontFace, Position};
 
 use crate::cli::Command;
 use crate::config::Config;
@@ -126,8 +126,11 @@ fn dmenu(options: &cli::Dmenu, env: &Environment) -> ExitCode {
     if options.password {
         picker = picker.hiding_the_query();
     }
-    let (width, height) = config.window_size();
-    if let Err(error) = cherrypicker_ui::run(&mut picker, width, height, None) {
+    let mut placement = config.placement();
+    if options.bottom {
+        placement.position = Position::Bottom;
+    }
+    if let Err(error) = cherrypicker_ui::run(&mut picker, placement, None) {
         eprintln!("cherrypicker: {error}");
         return ExitCode::FAILURE;
     }
@@ -237,9 +240,8 @@ fn launcher(env: Environment) -> ExitCode {
         .with_style(config.style())
         .with_fallback_font(config.fallback_font())
         .with_font(find_font(&config));
-    let (width, height) = config.window_size();
     let close_when_readable = instance.as_ref().map(|guard| guard.listener.as_fd());
-    let exit = match cherrypicker_ui::run(&mut launcher, width, height, close_when_readable) {
+    let exit = match cherrypicker_ui::run(&mut launcher, config.placement(), close_when_readable) {
         Ok(exit) => exit,
         Err(error) => {
             eprintln!("cherrypicker: {error}");

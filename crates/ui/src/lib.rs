@@ -16,5 +16,5 @@ mod shm;
 mod windows;
 
 pub use fonts::{Face, FontFace, find as find_font};
-pub use shell::{Exit, Flow, ShellError, View, run};
+pub use shell::{Exit, Flow, Placement, Position, ShellError, View, run};
 pub use windows::{Window, WindowId};
