@@ -103,6 +103,8 @@ theme = "dark"       # or "light"
 # font_pattern = "style=Medium"   # the face, in fontconfig's syntax (`weight=bold`,
                             # `style=Light:width=condensed`): added to a name, or
                             # chosen among the faces of a font file (a .ttc has several)
+# font_index = 0            # or the face of a font file by its number, which is quicker:
+                            # `fc-query -f '%{index} %{style}\n' FILE` lists them
 font_size = 16       # list titles; the search field and the details scale with it
 # For characters the built-in fonts lack (Chinese, Japanese, Thai, …). When unset,
 # fc-match finds one, only once such a character is on screen.

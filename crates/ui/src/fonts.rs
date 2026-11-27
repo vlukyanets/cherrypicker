@@ -64,37 +64,58 @@ impl FontProvider for FallbackFonts {
     }
 }
 
-/// The face fontconfig has for `name` (`Inter`, `JetBrains Mono:style=Bold`), or
+/// How the face of a font is chosen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Face<'a> {
+    /// The face with this number in a font file (a `.ttc` collection has several); a
+    /// font name takes 0 only, its face is fontconfig's choice.
+    Index(u32),
+    /// fontconfig's properties for the face (`style=Medium`,
+    /// `weight=semibold:width=condensed`): added to a font name, or matched against the
+    /// faces of a font file, which is then the only font fontconfig is shown.
+    Pattern(&'a str),
+}
+
+/// The face fontconfig has for `name` (`Inter`, `JetBrains Mono:style=Bold`), or of
 /// `name` itself when it is a path to a font file; checked to be a font egui can load.
-/// `pattern` is fontconfig's properties for the face (`style=Medium`,
-/// `weight=semibold:width=condensed`): added to the name, or matched against the faces
-/// of the file, which is the only font fontconfig is shown. The error says what to do.
-/// Takes as long as starting fc-match, about 10–20 ms: call it off the startup path.
-pub fn find(name: &str, pattern: Option<&str>) -> Result<FontFace, String> {
-    let pattern = pattern.map(|pattern| pattern.trim().trim_start_matches(':'));
-    let face = if name.contains('/') {
-        match pattern {
-            Some(pattern) => match_in_file(Path::new(name), pattern)?,
-            None => (PathBuf::from(name), 0),
+/// The error says what to do. Takes as long as starting fc-match, about 10–20 ms: call
+/// it off the startup path.
+pub fn find(name: &str, face: Face<'_>) -> Result<FontFace, String> {
+    let face = match (name.contains('/'), face) {
+        (true, Face::Index(index)) => (PathBuf::from(name), index),
+        (true, Face::Pattern(pattern)) => match_in_file(Path::new(name), trimmed(pattern))?,
+        (false, Face::Index(1..)) => {
+            return Err(format!(
+                "font_index applies to a font file, and {name:?} is a font name; \
+                 choose its face with font_pattern"
+            ));
         }
-    } else {
-        let query = match pattern {
-            Some(pattern) => format!("{name}:{pattern}"),
-            None => name.to_string(),
-        };
-        let output = std::process::Command::new("fc-match")
-            .arg("--format=%{family}\\n%{file}\\n%{index}")
-            .arg(&query)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .map_err(|error| format!("cannot run fc-match to find the font {name:?}: {error}"))?;
-        let answer = String::from_utf8_lossy(&output.stdout);
-        matched(&answer, name).ok_or_else(|| {
-            format!("no installed font is called {name:?}; `fc-list : family` lists them")
-        })?
+        (false, face) => {
+            let query = match face {
+                Face::Pattern(pattern) => format!("{name}:{}", trimmed(pattern)),
+                Face::Index(_) => name.to_string(),
+            };
+            let output = std::process::Command::new("fc-match")
+                .arg("--format=%{family}\\n%{file}\\n%{index}")
+                .arg(&query)
+                .stdin(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .output()
+                .map_err(|error| {
+                    format!("cannot run fc-match to find the font {name:?}: {error}")
+                })?;
+            let answer = String::from_utf8_lossy(&output.stdout);
+            matched(&answer, name).ok_or_else(|| {
+                format!("no installed font is called {name:?}; `fc-list : family` lists them")
+            })?
+        }
     };
     checked(face)
+}
+
+/// A pattern without the colon that starts the properties in fontconfig's syntax.
+fn trimmed(pattern: &str) -> &str {
+    pattern.trim().trim_start_matches(':')
 }
 
 /// `face` when egui can draw it.
@@ -110,7 +131,16 @@ fn checked(face: FontFace) -> Result<FontFace, String> {
     }
     let data = map_file(&face.0)
         .ok_or_else(|| format!("cannot read the font file {}", face.0.display()))?;
-    if !loadable((*data).as_ref(), face.1) {
+    let data = (*data).as_ref();
+    if !loadable(data, face.1) {
+        if face.1 > 0 && loadable(data, 0) {
+            return Err(format!(
+                "{} has {} faces, numbered from 0; font_index {} is not one of them",
+                face.0.display(),
+                faces(data),
+                face.1
+            ));
+        }
         return Err(format!("{} is not a font file (TTF, OTF or TTC)", face.0.display()));
     }
     Ok(face)
@@ -181,6 +211,16 @@ fn matched(answer: &str, name: &str) -> Option<FontFace> {
         .split(',')
         .any(|family| family.trim().eq_ignore_ascii_case(wanted))
         .then(|| (PathBuf::from(file), index))
+}
+
+/// How many faces the font file `data` has: a collection says, a font is one.
+fn faces(data: &[u8]) -> u32 {
+    match data.get(8..12) {
+        Some(count) if data.starts_with(b"ttcf") => {
+            u32::from_be_bytes(count.try_into().unwrap_or_default())
+        }
+        _ => 1,
+    }
 }
 
 /// Whether egui can load face `index` of `data`. egui panics on a font it cannot load,
@@ -325,14 +365,14 @@ pub(crate) mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let font = dir.path().join("My Font.ttf");
         std::fs::write(&font, hack()).expect("write file");
-        assert_eq!(find(font.to_str().expect("utf-8"), None), Ok((font.clone(), 0)));
+        assert_eq!(find(font.to_str().expect("utf-8"), Face::Index(0)), Ok((font.clone(), 0)));
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, b"not really a font").expect("write file");
         assert!(
-            find(text.to_str().expect("utf-8"), None)
+            find(text.to_str().expect("utf-8"), Face::Index(0))
                 .is_err_and(|error| error.contains("not a font"))
         );
-        assert!(find("/no/such/font.ttf", None).is_err());
+        assert!(find("/no/such/font.ttf", Face::Index(0)).is_err());
     }
 
     /// A font collection of Hack (Regular) and Ubuntu Light, both from egui.
@@ -364,16 +404,30 @@ pub(crate) mod tests {
         let path = dir.path().join("Two.ttc");
         std::fs::write(&path, collection()).expect("write file");
         let file = path.to_str().expect("utf-8");
-        assert_eq!(find(file, None), Ok((path.clone(), 0)));
-        assert_eq!(find(file, Some("weight=light")), Ok((path.clone(), 1)));
-        assert_eq!(find(file, Some(":style=Light")), Ok((path.clone(), 1)));
-        assert_eq!(find(file, Some("style=Regular")), Ok((path.clone(), 0)));
-        let error = find(file, Some("weight=abc")).expect_err("not fontconfig's");
+        assert_eq!(find(file, Face::Index(0)), Ok((path.clone(), 0)));
+        assert_eq!(find(file, Face::Pattern("weight=light")), Ok((path.clone(), 1)));
+        assert_eq!(find(file, Face::Pattern(":style=Light")), Ok((path.clone(), 1)));
+        assert_eq!(find(file, Face::Pattern("style=Regular")), Ok((path.clone(), 0)));
+        let error = find(file, Face::Pattern("weight=abc")).expect_err("not fontconfig's");
         assert!(error.contains("fontconfig's syntax"), "{error}");
         let text = dir.path().join("notes.txt");
         std::fs::write(&text, b"not really a font").expect("write file");
-        let error = find(text.to_str().expect("utf-8"), Some("style=Light")).expect_err("text");
+        let error =
+            find(text.to_str().expect("utf-8"), Face::Pattern("style=Light")).expect_err("text");
         assert!(error.contains("not a font"), "{error}");
+    }
+
+    #[test]
+    fn takes_the_face_of_a_font_file_by_its_number() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("Two.ttc");
+        std::fs::write(&path, collection()).expect("write file");
+        let file = path.to_str().expect("utf-8");
+        assert_eq!(find(file, Face::Index(1)), Ok((path.clone(), 1)));
+        let error = find(file, Face::Index(2)).expect_err("no third face");
+        assert!(error.ends_with("has 2 faces, numbered from 0; font_index 2 is not one of them"));
+        let error = find("Inter", Face::Index(1)).expect_err("a name");
+        assert!(error.contains("font_pattern"), "{error}");
     }
 
     #[test]
