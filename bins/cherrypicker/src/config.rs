@@ -197,6 +197,20 @@ impl Config {
         }
     }
 
+    /// Font files named from the home directory, `~/.local/share/fonts/…`, with the
+    /// home directory put in; nothing changes without one.
+    pub fn expand_home(&mut self, home: Option<&Path>) {
+        let Some(home) = home else { return };
+        let expand = |path: &str| path.strip_prefix("~/").map(|rest| home.join(rest));
+        if let Some(font) = self.ui.font.as_deref().and_then(expand) {
+            self.ui.font = Some(font.to_string_lossy().into_owned());
+        }
+        let fallback = self.ui.fallback_font.as_deref().and_then(Path::to_str).and_then(expand);
+        if fallback.is_some() {
+            self.ui.fallback_font = fallback;
+        }
+    }
+
     pub fn fallback_font(&self) -> Option<(PathBuf, u32)> {
         Some((self.ui.fallback_font.clone()?, self.ui.fallback_font_index))
     }
@@ -255,6 +269,24 @@ mod tests {
         assert_eq!(Config::parse(""), Ok(Config::default()));
         assert_eq!(Config::default().style(), Style::default());
         assert_eq!(Config::default().window_size(), (640, 440));
+    }
+
+    #[test]
+    fn finds_font_files_from_the_home_directory() {
+        let text = "[ui]\nfont = \"~/fonts/My Font.ttf\"\nfallback_font = \"~/fonts/cjk.ttc\"";
+        let mut config = Config::parse(text).expect("valid config");
+        config.expand_home(None);
+        assert_eq!(config.ui.font.as_deref(), Some("~/fonts/My Font.ttf"));
+        config.expand_home(Some(Path::new("/home/user")));
+        assert_eq!(config.ui.font.as_deref(), Some("/home/user/fonts/My Font.ttf"));
+        assert_eq!(config.ui.fallback_font, Some(PathBuf::from("/home/user/fonts/cjk.ttc")));
+
+        let mut config = Config::parse("[ui]\nfont = \"Inter\"").expect("valid config");
+        config.expand_home(Some(Path::new("/home/user")));
+        assert_eq!(config.ui.font.as_deref(), Some("Inter"));
+        let mut config = Config::parse("[ui]\nfont = \"~other/a.ttf\"").expect("valid config");
+        config.expand_home(Some(Path::new("/home/user")));
+        assert_eq!(config.ui.font.as_deref(), Some("~other/a.ttf"), "another user's home");
     }
 
     #[test]

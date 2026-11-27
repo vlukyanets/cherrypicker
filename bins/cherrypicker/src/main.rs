@@ -90,10 +90,11 @@ fn find_font(config: &Config) -> impl FnOnce() -> Option<FontFace> + 'static {
 fn load_config(env: &Environment) -> Config {
     let Some(home) = env.config_home() else { return Config::default() };
     let path = config::path(&home);
-    let (config, error) = Config::load(&path);
+    let (mut config, error) = Config::load(&path);
     if let Some(error) = error {
         eprintln!("cherrypicker: {}: {error}\nUsing the default settings.", path.display());
     }
+    config.expand_home(env.home());
     config
 }
 

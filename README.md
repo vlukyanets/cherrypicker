@@ -98,8 +98,8 @@ key has a default; this file lists them all:
 ```toml
 [ui]
 theme = "dark"       # or "light"
-# font = "JetBrains Mono"   # a name as `fc-list : family` shows it, or a font file;
-                            # the built-in Hack when unset
+# font = "JetBrains Mono"   # a name as `fc-list : family` shows it, or a font file
+                            # (`~/` is your home); the built-in Hack when unset
 # font_pattern = "style=Medium"   # the face, in fontconfig's syntax (`weight=bold`,
                             # `style=Light:width=condensed`): added to a name, or
                             # chosen among the faces of a font file (a .ttc has several)
